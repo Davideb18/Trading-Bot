@@ -529,6 +529,119 @@ class FaultTests(unittest.TestCase):
         with rm.api_client.operation_budget(4.0):
             self.assertEqual(rm.api_client.control.get("/prop/control"), [])
 
+    def test_llm_advisory_sentinel_disabled_by_default(self):
+        import llm_risk_manager_prop as lrmp
+        from prop_independent import IndependentRiskAPI
+
+        cfg_path = Path(self.tmp.name) / "config_prop_nfix8.json"
+        cfg_path.write_text(json.dumps({**self.config, "exchange": {"name": "bybit", "key": "k" * 16, "secret": "s" * 24}}))
+        state_path = Path(self.tmp.name) / "risk_manager_prop_state.json"
+
+        direct_mock = Mock()
+        direct_mock.operation_budget.side_effect = lambda sec=4.0: __import__("contextlib").nullcontext()
+        emergency_mock = Mock()
+        started_threads: list[str] = []
+
+        class _FakeThread:
+            def __init__(self, *, target=None, daemon=None, name=None):
+                self._name = name
+
+            def start(self):
+                started_threads.append(self._name)
+
+        with patch.object(lrmp, "PROFILE_CONFIG", cfg_path), \
+             patch.object(lrmp, "STATE_FILE", state_path), \
+             patch.object(lrmp, "configure_logging", return_value=True), \
+             patch.object(lrmp, "independent_supervisor", side_effect=lambda p, sf, ctrl: (IndependentRiskAPI(direct_mock, ctrl), emergency_mock)), \
+             patch.object(lrmp, "SentimentAnalyzer") as sentiment_cls, \
+             patch("freqtrade.prop_security.supervisor_config", side_effect=lambda c: c), \
+             patch("freqtrade.prop_security.validate_deployment", return_value=self.profile), \
+             patch("llm_risk_manager_prop.signal.signal"):
+            rm = lrmp.RiskManager()
+        self.addCleanup(rm.api_client.control.session.close)
+        self.addCleanup(rm.rules_api.session.close)
+
+        self.assertFalse(rm.llm_sentinel_enabled)
+        self.assertIsNone(rm.sentiment)
+        sentiment_cls.assert_not_called()
+
+        with patch("llm_risk_manager_prop.threading.Thread", _FakeThread), \
+             patch("prop_risk_guard.RiskGuard.run", return_value=None):
+            rm.run()
+
+        self.assertIn("Macro-Guard", started_threads)
+        self.assertIn("HyroTrader-Rules", started_threads)
+        self.assertNotIn("LLM-Advisory", started_threads)
+
+    def test_macro_guard_mode_off_and_wide_parity(self):
+        import llm_risk_manager_prop as lrmp
+        from prop_independent import IndependentRiskAPI
+
+        cfg_path = Path(self.tmp.name) / "config_prop_nfix8.json"
+        cfg_path.write_text(
+            json.dumps({**self.config, "exchange": {"name": "bybit", "key": "k" * 16, "secret": "s" * 24}})
+        )
+        state_path = Path(self.tmp.name) / "risk_manager_prop_state.json"
+        direct_mock = Mock()
+        direct_mock.operation_budget.side_effect = lambda sec=4.0: __import__("contextlib").nullcontext()
+        emergency_mock = Mock()
+        started_threads: list[str] = []
+
+        class _FakeThread:
+            def __init__(self, *, target=None, daemon=None, name=None):
+                self._name = name
+
+            def start(self):
+                started_threads.append(self._name)
+
+        with patch.object(lrmp, "PROFILE_CONFIG", cfg_path), \
+             patch.object(lrmp, "STATE_FILE", state_path), \
+             patch.object(lrmp, "MACRO_GUARD_MODE", "off"), \
+             patch.object(lrmp, "configure_logging", return_value=True), \
+             patch.object(lrmp, "independent_supervisor", side_effect=lambda p, sf, ctrl: (IndependentRiskAPI(direct_mock, ctrl), emergency_mock)), \
+             patch("freqtrade.prop_security.supervisor_config", side_effect=lambda c: c), \
+             patch("freqtrade.prop_security.validate_deployment", return_value=self.profile), \
+             patch("llm_risk_manager_prop.signal.signal"):
+            rm_off = lrmp.RiskManager()
+        self.addCleanup(rm_off.api_client.control.session.close)
+        self.addCleanup(rm_off.rules_api.session.close)
+        self.assertEqual(rm_off.macro_guard_mode, "off")
+        self.assertIsNone(rm_off.macro_monitor)
+
+        with patch("llm_risk_manager_prop.threading.Thread", _FakeThread), \
+             patch("prop_risk_guard.RiskGuard.run", return_value=None):
+            rm_off.run()
+        self.assertNotIn("Macro-Guard", started_threads)
+        self.assertIn("HyroTrader-Rules", started_threads)
+
+        # Wide mode (-5% 1h / -10% 24h): -4.2% 1h does NOT pause, -5.2% 1h DOES pause
+        rm_wide = lrmp.RiskManager.__new__(lrmp.RiskManager)
+        rm_wide.macro_guard_mode = "wide"
+        rm_wide._shutdown = SimpleNamespace(is_set=Mock(side_effect=[False, False, True]), wait=Mock())
+        rm_wide.request_macro_pause = Mock()
+        rm_wide.macro_monitor = SimpleNamespace(
+            get_metrics=Mock(
+                side_effect=[
+                    {"btc_1h_pct": -4.2, "btc_24h_pct": -8.5},  # standard would trigger, wide does NOT
+                    {"btc_1h_pct": -5.2, "btc_24h_pct": -8.5},  # wide triggers
+                ]
+            )
+        )
+        rm_wide._macro_loop()
+        self.assertEqual([c.args[0] for c in rm_wide.request_macro_pause.call_args_list], [True])
+
+        # Invalid mode fails closed
+        with patch.object(lrmp, "PROFILE_CONFIG", cfg_path), \
+             patch.object(lrmp, "STATE_FILE", state_path), \
+             patch.object(lrmp, "MACRO_GUARD_MODE", "invalid_mode"), \
+             patch.object(lrmp, "configure_logging", return_value=True), \
+             patch.object(lrmp, "independent_supervisor", side_effect=lambda p, sf, ctrl: (IndependentRiskAPI(direct_mock, ctrl), emergency_mock)), \
+             patch("freqtrade.prop_security.supervisor_config", side_effect=lambda c: c), \
+             patch("freqtrade.prop_security.validate_deployment", return_value=self.profile), \
+             patch("llm_risk_manager_prop.signal.signal"):
+            with self.assertRaises(ValueError):
+                lrmp.RiskManager()
+
     def test_duplicate_unacknowledged_fault_events_deduplicated_except_during_pending_ack(self):
         from freqtrade.prop_controls import publish_fault_event
         for _ in range(4):

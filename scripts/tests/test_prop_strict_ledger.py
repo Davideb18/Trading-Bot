@@ -308,3 +308,150 @@ def test_sequential_cohorts_flat_start_dedup_and_p1_equivalence():
     assert [r["days_to_first_payout"] for r in res["one_step_cohorts"]] == [29.0, 28.0, 27.0]
     assert [r["days_to_qualify"] for r in res["two_step_cohorts"]] == [29.0, 28.0, 27.0]
     assert [r["days_to_first_payout"] for r in res["two_step_cohorts"]] == [39.0, 38.0, 37.0]
+
+
+def test_next_timeframe_boundary_aligns_non_5m_phase_transitions():
+    from datetime import timedelta
+    from scripts.prop_backtest_1to1 import _next_timeframe_boundary, run_sequential_program_cohorts
+
+    assert _next_timeframe_boundary(datetime(2026, 1, 20, 14, 0, 0, tzinfo=UTC)) == datetime(
+        2026, 1, 20, 14, 5, 0, tzinfo=UTC
+    )
+    assert _next_timeframe_boundary(datetime(2026, 1, 20, 14, 1, 0, tzinfo=UTC)) == datetime(
+        2026, 1, 20, 14, 5, 0, tzinfo=UTC
+    )
+    assert _next_timeframe_boundary(datetime(2026, 1, 20, 14, 4, 59, tzinfo=UTC)) == datetime(
+        2026, 1, 20, 14, 5, 0, tzinfo=UTC
+    )
+    assert _next_timeframe_boundary(datetime(2026, 1, 20, 23, 57, 0, tzinfo=UTC)) == datetime(
+        2026, 1, 21, 0, 0, 0, tzinfo=UTC
+    )
+
+    phase_starts = []
+
+    def fake_run_cached_cohort(ohclv_lists, analyzed_dfs, start_date, end_date):
+        assert int(start_date.timestamp()) % 300 == 0
+        phase_starts.append((bt._prop_profile["profile_id"], bt._prop_profile["phase_id"], start_date))
+        if bt._prop_profile["phase_id"] in ("evaluation", "phase_1"):
+            # Non-5m 1m detail pass timestamp (14:03 UTC) that previously broke Phase 2 & Funded!
+            bt.prop_pass_dt = datetime(2026, 1, 20, 14, 3, 0, tzinfo=UTC)
+            return {
+                "cohort_start": start_date.strftime("%Y-%m-%d"),
+                "outcome": "PASS",
+                "days_elapsed": 19.59,
+                "pass_dt": bt.prop_pass_dt.isoformat(),
+                "halt_dt": None,
+                "inactivity_dt": None,
+                "first_enter_attempt_ts": "2026-01-02T00:05:00+00:00",
+                "flat_unpaused_midnights": ["2026-01-01"],
+                "qualifying_days": 4,
+                "max_daily_dd_wick": 35.0,
+                "max_overall_dd_wick": 45.0,
+                "official_daily_breach_wick_bars": 0,
+                "official_overall_breach_wick_bars": 0,
+                "shock_1coin_50_breach_bars": 0,
+                "budget_denials": {},
+            }
+        bt.prop_pass_dt = datetime(2026, 2, 2, 9, 7, 0, tzinfo=UTC)
+        return {
+            "cohort_start": start_date.strftime("%Y-%m-%d"),
+            "outcome": "PASS",
+            "days_elapsed": 12.8,
+            "pass_dt": bt.prop_pass_dt.isoformat(),
+            "halt_dt": None,
+            "inactivity_dt": None,
+            "qualifying_days": 4,
+            "max_daily_dd_wick": 25.0,
+            "max_overall_dd_wick": 30.0,
+            "official_daily_breach_wick_bars": 0,
+            "official_overall_breach_wick_bars": 0,
+            "shock_1coin_50_breach_bars": 0,
+            "budget_denials": {},
+        }
+
+    bt = SimpleNamespace(
+        _prop_profile=build_program_profiles()["one_step_eval"],
+        _stop_on_halt=True,
+        _stop_on_pass=True,
+        _stop_on_inactivity=False,
+        _ignore_target_pause=False,
+        timeframe_td=timedelta(minutes=5),
+        prop_pass_dt=None,
+    )
+    bt.run_cached_cohort = fake_run_cached_cohort
+    res = run_sequential_program_cohorts(
+        bt, {}, {}, [datetime(2026, 1, 1, tzinfo=UTC)], datetime(2026, 3, 1, tzinfo=UTC)
+    )
+    assert phase_starts[1][2] == datetime(2026, 1, 20, 14, 5, 0, tzinfo=UTC)  # 1-Step Funded
+    assert phase_starts[2][2] == datetime(2026, 1, 20, 14, 5, 0, tzinfo=UTC)  # 2-Step P2
+    assert phase_starts[3][2] == datetime(2026, 2, 2, 9, 10, 0, tzinfo=UTC)   # 2-Step Funded
+    os_s = res["one_step_summary"]
+    ts_s = res["two_step_summary"]
+    assert os_s["funded_resolved_payout_rate_pct"] == 100.0
+    assert ts_s["p1_qualified_count"] == 1
+    assert ts_s["funded_resolved_payout_rate_pct"] == 100.0
+
+
+def test_run_cached_cohort_rejects_misaligned_start_and_inactivity_cannot_be_masked_by_pass():
+    from collections import defaultdict
+    from datetime import timedelta
+    import pytest
+    from scripts.prop_backtest_1to1 import PropParityBacktesting
+
+    fake_bt = SimpleNamespace(timeframe_td=timedelta(minutes=5))
+    with pytest.raises(ValueError, match="not aligned to timeframe"):
+        PropParityBacktesting.run_cached_cohort.__wrapped__(
+            fake_bt,
+            {},
+            {},
+            datetime(2026, 1, 20, 14, 3, 0, tzinfo=UTC),
+            datetime(2026, 3, 1, 0, 0, 0, tzinfo=UTC),
+        )
+
+    # Verify _build_cohort_result strict precedence: FAIL_INACTIVITY_30D beats PASS, FAIL_OFFICIAL beats all
+    state = SimpleNamespace(
+        wallets=SimpleNamespace(get_total=lambda _c: 5520.0),
+        config={"stake_currency": "USDT"},
+        _prop_profile={"initial_balance": 5000.0},
+        _strict_wick_guard=True,
+        prop_official_breach_close=None,
+        prop_official_breach_wick=None,
+        prop_inactivity_breach=True,
+        prop_inactivity_dt=datetime(2026, 1, 31, 0, 0, tzinfo=UTC),
+        prop_halted=False,
+        prop_halt_dt=None,
+        prop_halt_reason=None,
+        prop_passed=True,
+        prop_pass_dt=datetime(2026, 2, 15, 0, 0, tzinfo=UTC),
+        prop_phase_start=datetime(2026, 1, 1, 0, 0, tzinfo=UTC),
+        prop_first_enter_attempt_ts=None,
+        prop_flat_unpaused_midnights=set(),
+        _cached_ledger={"counted_profit": 520.0, "qualifying_days": ["2026-02-10", "2026-02-12", "2026-02-15"]},
+        prop_max_daily_dd_close=0.0,
+        prop_max_daily_dd_wick=0.0,
+        prop_max_overall_dd_close=0.0,
+        prop_max_overall_dd_wick=0.0,
+        prop_official_daily_breach_wick_bars=0,
+        prop_official_overall_breach_wick_bars=0,
+        prop_funded_margin_gt_25pct_bars=0,
+        prop_funded_notional_gt_2x_bars=0,
+        prop_max_slot_notional_observed=0.0,
+        prop_max_aggregate_notional_observed=0.0,
+        prop_shock_1coin_35_breach_bars=0,
+        prop_shock_1coin_50_breach_bars=0,
+        prop_shock_2coin_25_breach_bars=0,
+        prop_min_post_shock_50_headroom_usd=5000.0,
+        prop_internal_wick_touch=None,
+        prop_keepalive_events=[],
+        prop_macro_pause_bars=0,
+        prop_rules_pause_bars=0,
+        prop_dynamic_shield_bars=0,
+        prop_budget_denials=defaultdict(int),
+    )
+    out = PropParityBacktesting._build_cohort_result(state, datetime(2026, 3, 1, tzinfo=UTC))
+    assert out["outcome"] == "FAIL_INACTIVITY_30D"
+    assert out["days_elapsed"] == 30.0
+
+    state.prop_official_breach_wick = "official_daily_wick (4790.00 <= 4800.00)"
+    out_off = PropParityBacktesting._build_cohort_result(state, datetime(2026, 3, 1, tzinfo=UTC))
+    assert out_off["outcome"] == "FAIL_OFFICIAL"

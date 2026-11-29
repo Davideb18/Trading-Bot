@@ -682,6 +682,18 @@ def _to_utc(dt_val: Any) -> datetime | None:
     return dt_val.astimezone(UTC)
 
 
+def _next_timeframe_boundary(
+    dt_val: datetime, timeframe_td: timedelta = timedelta(minutes=5)
+) -> datetime:
+    """Return the first UTC timestamp strictly after `dt_val` aligned to `timeframe_td`."""
+    dt_utc = _to_utc(dt_val)
+    assert dt_utc is not None
+    tf_s = max(1, int(timeframe_td.total_seconds()))
+    ts_s = int(dt_utc.timestamp())
+    next_s = ((ts_s // tf_s) + 1) * tf_s
+    return datetime.fromtimestamp(next_s, tz=UTC)
+
+
 def _localtrade_to_record(tr: LocalTrade) -> dict[str, Any]:
     orders_out = []
     for idx, o in enumerate(tr.orders):
@@ -898,6 +910,7 @@ class PropParityBacktesting(Backtesting):
         extra_slippage_bps_roundtrip: float = 0.0,
         stop_on_halt: bool = True,
         stop_on_pass: bool = False,
+        stop_on_inactivity: bool = False,
         strict_wick_guard: bool = False,
     ) -> None:
         self._universe_pairs = list(universe_pairs)
@@ -908,6 +921,7 @@ class PropParityBacktesting(Backtesting):
         self._extra_slippage_bps = float(extra_slippage_bps_roundtrip)
         self._stop_on_halt = stop_on_halt
         self._stop_on_pass = stop_on_pass
+        self._stop_on_inactivity = bool(stop_on_inactivity)
         self._strict_wick_guard = strict_wick_guard
         self._ignore_target_pause: bool = False
         self._sim_main_time: datetime | None = None
@@ -1443,6 +1457,7 @@ class PropParityBacktesting(Backtesting):
         self.prop_month_max_dd_close_by_month: dict[str, float] = {}
         self.prop_month_max_dd_wick_by_month: dict[str, float] = {}
         self.prop_inactivity_breach: bool = False
+        self.prop_inactivity_dt: datetime | None = None
         self.prop_macro_paused: bool = False
         self.prop_macro_clean_streak: int = 0
         self.prop_rules_paused: bool = False
@@ -1580,7 +1595,11 @@ class PropParityBacktesting(Backtesting):
 
     def _is_entry_paused(self) -> bool:
         return (
-            self.prop_halted or self.prop_macro_paused or self.prop_rules_paused or self.prop_passed
+            self.prop_halted
+            or (self._stop_on_inactivity and self.prop_inactivity_breach)
+            or self.prop_macro_paused
+            or self.prop_rules_paused
+            or self.prop_passed
         )
 
     def _update_btc_macro(self, current_time: datetime) -> None:
@@ -1642,7 +1661,13 @@ class PropParityBacktesting(Backtesting):
         if target_hit and self.prop_milestone_pass_dt is None:
             self.prop_milestone_pass_dt = _to_utc(current_time)
 
-        if not self.prop_passed and not self._ignore_target_pause and target_hit:
+        if (
+            not self.prop_passed
+            and not self.prop_halted
+            and not (self._stop_on_inactivity and self.prop_inactivity_breach)
+            and not self._ignore_target_pause
+            and target_hit
+        ):
             self.prop_passed = True
             self.prop_pass_dt = self.prop_milestone_pass_dt
             self.prop_rules_paused = True
@@ -1655,15 +1680,9 @@ class PropParityBacktesting(Backtesting):
             self.prop_rules_paused = False
             self.prop_rules_pause_reason = None
 
-    def _emergency_close_all(
-        self, current_time: datetime, reason: str, use_low: bool = False
+    def _close_open_trades_at_market(
+        self, current_time: datetime, use_low: bool = False
     ) -> None:
-        if self.prop_halted:
-            return
-        self.prop_halted = True
-        self.prop_halt_reason = reason
-        self.prop_halt_dt = _to_utc(current_time)
-
         for tr in list(LocalTrade.bt_trades_open):
             if tr.has_open_orders:
                 self.cancel_open_orders(tr, current_time)
@@ -1692,6 +1711,23 @@ class PropParityBacktesting(Backtesting):
                 ord_obj = exit_trade.orders[-1]
                 self._process_exit_order(ord_obj, exit_trade, current_time, fake_row, tr.pair)
         self.wallets.update()
+
+    def _emergency_close_all(
+        self, current_time: datetime, reason: str, use_low: bool = False
+    ) -> None:
+        if self.prop_halted:
+            return
+        self.prop_halted = True
+        self.prop_halt_reason = reason
+        self.prop_halt_dt = _to_utc(current_time)
+        self._close_open_trades_at_market(current_time, use_low=use_low)
+
+    def _record_inactivity_breach(self, current_time: datetime) -> None:
+        if not self.prop_inactivity_breach:
+            self.prop_inactivity_breach = True
+            self.prop_inactivity_dt = _to_utc(current_time)
+        if self._stop_on_inactivity and LocalTrade.bt_trades_open:
+            self._close_open_trades_at_market(current_time, use_low=False)
 
     def _on_tick_rollover_and_guard(self, current_time: datetime, eval_drawdown: bool) -> None:
         dt_utc = _to_utc(current_time)
@@ -1742,7 +1778,11 @@ class PropParityBacktesting(Backtesting):
             ):
                 self.prop_flat_unpaused_midnights.add(day_str)
 
-        if not eval_drawdown or self.prop_halted:
+        if (
+            not eval_drawdown
+            or self.prop_halted
+            or (self._stop_on_inactivity and self.prop_inactivity_breach)
+        ):
             return
 
         if (
@@ -1752,7 +1792,7 @@ class PropParityBacktesting(Backtesting):
         ):
             inact_days = (dt_utc - self.prop_latest_activity_dt).total_seconds() / 86400.0
             if inact_days >= 30.0:
-                self.prop_inactivity_breach = True
+                self._record_inactivity_breach(current_time)
             return
 
         # 2. Evaluate RiskGuard on real floating equity (close AND conservative intrabar low)
@@ -1891,7 +1931,7 @@ class PropParityBacktesting(Backtesting):
         # 3. 24-day Inactivity Keep-Alive check & 30d breach sentinel
         inact_days = (dt_utc - self.prop_latest_activity_dt).total_seconds() / 86400.0
         if inact_days >= 30.0:
-            self.prop_inactivity_breach = True
+            self._record_inactivity_breach(current_time)
         # Artificial micro-trades must never reset the inactivity clock.
 
     def _time_generator(self, start_date: datetime, end_date: datetime):
@@ -1911,8 +1951,10 @@ class PropParityBacktesting(Backtesting):
             eval_ts = self._last_eval_det_ts if self._last_eval_det_ts is not None else ct
             self._on_tick_rollover_and_guard(eval_ts, eval_drawdown=True)
             self._last_eval_det_ts = None
-            if (self._stop_on_halt and self.prop_halted) or (
-                self._stop_on_pass and self.prop_passed
+            if (
+                (self._stop_on_halt and self.prop_halted)
+                or (self._stop_on_inactivity and self.prop_inactivity_breach)
+                or (self._stop_on_pass and self.prop_passed)
             ):
                 return
 
@@ -2271,7 +2313,11 @@ class PropParityBacktesting(Backtesting):
         self._on_tick_rollover_and_guard(current_time, eval_drawdown=False)
         self.prop_latest_bars[pair] = (row[OPEN_IDX], row[HIGH_IDX], row[LOW_IDX], row[CLOSE_IDX])
 
-        if self.prop_halted or (self._stop_on_pass and self.prop_passed):
+        if (
+            self.prop_halted
+            or (self._stop_on_inactivity and self.prop_inactivity_breach)
+            or (self._stop_on_pass and self.prop_passed)
+        ):
             return None
 
         effective_can_enter = can_enter and (not self._is_entry_paused())
@@ -2292,23 +2338,26 @@ class PropParityBacktesting(Backtesting):
 
     def _build_cohort_result(self, end_date: datetime) -> dict[str, Any]:
         final_eq = float(self.wallets.get_total(self.config["stake_currency"]))
-        outcome = (
-            "PASS"
-            if self.prop_passed
-            else (
-                "FAIL_INACTIVITY_30D"
-                if self.prop_inactivity_breach
-                else (
-                    "FAIL_OFFICIAL"
-                    if (
-                        self.prop_official_breach_close
-                        or (self._strict_wick_guard and self.prop_official_breach_wick)
-                    )
-                    else ("HALT_INTERNAL_GUARD" if self.prop_halted else "OPEN_END")
-                )
-            )
+        is_official_breach = bool(
+            self.prop_official_breach_close
+            or (self._strict_wick_guard and self.prop_official_breach_wick)
         )
-        end_ref = self.prop_pass_dt or self.prop_halt_dt or _to_utc(end_date)
+        if is_official_breach:
+            outcome = "FAIL_OFFICIAL"
+        elif self.prop_inactivity_breach:
+            outcome = "FAIL_INACTIVITY_30D"
+        elif self.prop_halted:
+            outcome = "HALT_INTERNAL_GUARD"
+        elif self.prop_passed:
+            outcome = "PASS"
+        else:
+            outcome = "OPEN_END"
+        end_ref = (
+            self.prop_halt_dt
+            or (self.prop_inactivity_dt if outcome == "FAIL_INACTIVITY_30D" else None)
+            or self.prop_pass_dt
+            or _to_utc(end_date)
+        )
         days_elapsed = max(0.0, (end_ref - self.prop_phase_start).total_seconds() / 86400.0)
         return {
             "cohort_start": self.prop_phase_start.strftime("%Y-%m-%d"),
@@ -2316,6 +2365,7 @@ class PropParityBacktesting(Backtesting):
             "days_elapsed": round(days_elapsed, 2),
             "pass_dt": str(self.prop_pass_dt) if self.prop_pass_dt else None,
             "halt_dt": str(self.prop_halt_dt) if self.prop_halt_dt else None,
+            "inactivity_dt": str(self.prop_inactivity_dt) if self.prop_inactivity_dt else None,
             "first_enter_attempt_ts": (
                 self.prop_first_enter_attempt_ts.isoformat()
                 if self.prop_first_enter_attempt_ts
@@ -2361,6 +2411,12 @@ class PropParityBacktesting(Backtesting):
         end_date: datetime,
     ) -> dict[str, Any]:
         """Run a fresh One-Step challenge cohort reusing pre-computed indicators."""
+        tf_td = getattr(self, "timeframe_td", timedelta(minutes=5))
+        tf_s = max(1, int(tf_td.total_seconds()))
+        if int(_to_utc(start_date).timestamp()) % tf_s != 0:
+            raise ValueError(
+                f"Cohort start_date {start_date} is not aligned to timeframe ({tf_s}s)"
+            )
         self.reset_backtest(self.enable_protections)
         self._reset_prop_state(start_date)
         self._hist_pairlists._last_bucket = None
@@ -2379,12 +2435,18 @@ class PropParityBacktesting(Backtesting):
             trade_dir,
         ) in self.time_pair_generator(start_date, end_date, list(ohclv_lists.keys()), ohclv_lists):
             self.backtest_loop(row, pair, current_time, trade_dir, not is_last_row)
-            if (self._stop_on_halt and self.prop_halted) or (
-                self._stop_on_pass and self.prop_passed
+            if (
+                (self._stop_on_halt and self.prop_halted)
+                or (self._stop_on_inactivity and self.prop_inactivity_breach)
+                or (self._stop_on_pass and self.prop_passed)
             ):
                 break
 
-        if not self.prop_halted and not self.prop_passed:
+        if (
+            not self.prop_halted
+            and not self.prop_passed
+            and not (self._stop_on_inactivity and self.prop_inactivity_breach)
+        ):
             self.handle_left_open(LocalTrade.bt_trades_open_pp, data=ohclv_lists)
             self.wallets.update()
             self._recompute_ledger(end_date)
@@ -2405,6 +2467,13 @@ class PropParityBacktesting(Backtesting):
             self._prop_profile = copy.deepcopy(one_step_eval_profile)
             os_res = self.run_cached_cohort(ohclv_lists, analyzed_dfs, start_date, end_date)
             return os_res, None
+
+        tf_td = getattr(self, "timeframe_td", timedelta(minutes=5))
+        tf_s = max(1, int(tf_td.total_seconds()))
+        if int(_to_utc(start_date).timestamp()) % tf_s != 0:
+            raise ValueError(
+                f"Cohort start_date {start_date} is not aligned to timeframe ({tf_s}s)"
+            )
 
         self._prop_profile = copy.deepcopy(one_step_eval_profile)
         self.reset_backtest(self.enable_protections)
@@ -2431,6 +2500,8 @@ class PropParityBacktesting(Backtesting):
                 if self.prop_halted:
                     os_res = self._build_cohort_result(end_date)
                     return os_res, None
+                if self._stop_on_inactivity and self.prop_inactivity_breach:
+                    break
                 if self.prop_passed:
                     os_res = self._build_cohort_result(end_date)
                     os_denials = os_res.get("budget_denials") or {}
@@ -2462,17 +2533,25 @@ class PropParityBacktesting(Backtesting):
                     self.prop_pass_dt = None
                     self.prop_milestone_pass_dt = None
                     self._recompute_ledger(current_time)
-                    if (self._stop_on_halt and self.prop_halted) or (
-                        self._stop_on_pass and self.prop_passed
+                    if (
+                        (self._stop_on_halt and self.prop_halted)
+                        or (self._stop_on_inactivity and self.prop_inactivity_breach)
+                        or (self._stop_on_pass and self.prop_passed)
                     ):
                         break
             else:
-                if (self._stop_on_halt and self.prop_halted) or (
-                    self._stop_on_pass and self.prop_passed
+                if (
+                    (self._stop_on_halt and self.prop_halted)
+                    or (self._stop_on_inactivity and self.prop_inactivity_breach)
+                    or (self._stop_on_pass and self.prop_passed)
                 ):
                     break
 
-        if not self.prop_halted and not self.prop_passed:
+        if (
+            not self.prop_halted
+            and not self.prop_passed
+            and not (self._stop_on_inactivity and self.prop_inactivity_breach)
+        ):
             self.handle_left_open(LocalTrade.bt_trades_open_pp, data=ohclv_lists)
             self.wallets.update()
             self._recompute_ledger(end_date)
@@ -3125,6 +3204,7 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
             "mcap_mode": meta.get("mcap_mode"),
             "anti_survivorship": meta.get("anti_survivorship"),
             "include_archived_delisted": meta.get("include_archived_delisted"),
+            "exclude_meme_political_fan": bool(meta.get("exclude_meme_political_fan", False)),
             "archived_delisted_included": meta.get("archived_delisted_included", []),
             "coverage_diagnostics": meta.get("coverage_diagnostics"),
             "limitations": meta.get("limitations", []),
@@ -3219,6 +3299,19 @@ def run_suite(args: argparse.Namespace) -> dict[str, Any]:
         "synthetic_mark_pairs": list(bt.prop_synthetic_mark_pairs),
         "synthetic_funding_pairs": list(bt.prop_synthetic_funding_pairs),
     }
+
+    if getattr(args, "prepare_cache_only", False):
+        out_prep = {
+            "prepared_pairs": len(ohclv_lists),
+            "cache_dir": str(cache_dir),
+            "min_date": str(min_date),
+            "max_date": str(max_date),
+            "delisted_fallbacks": delisted_fallbacks,
+            "runtime_sec": round(time.time() - t0, 1),
+        }
+        if getattr(args, "output_json", ""):
+            Path(args.output_json).write_text(json.dumps(out_prep, indent=2), encoding="utf-8")
+        return out_prep
 
     if getattr(args, "grid_json", ""):
         return run_grid_sweep(
@@ -3431,6 +3524,7 @@ def _run_continuous_pass(
     bt._prop_profile = copy.deepcopy(profile)
     bt._stop_on_halt = False
     bt._stop_on_pass = False
+    bt._stop_on_inactivity = False
     bt._ignore_target_pause = bool(ignore_target_pause)
     bt.reset_backtest(bt.enable_protections)
     bt._reset_prop_state(min_date)
@@ -3531,6 +3625,9 @@ def _run_continuous_pass(
         "internal_wick_touch": bt.prop_internal_wick_touch,
         "keepalive_count": len(bt.prop_keepalive_events),
         "inactivity_30d_breach": bt.prop_inactivity_breach,
+        "inactivity_breach_dt": (
+            str(bt.prop_inactivity_dt) if getattr(bt, "prop_inactivity_dt", None) else None
+        ),
         "macro_pause_bars": bt.prop_macro_pause_bars,
         "rules_pause_bars": bt.prop_rules_pause_bars,
         "dynamic_shield_bars": bt.prop_dynamic_shield_bars,
@@ -3636,10 +3733,13 @@ def run_sequential_program_cohorts(
     saved_profile = copy.deepcopy(bt._prop_profile)
     saved_stop_halt = bt._stop_on_halt
     saved_stop_pass = bt._stop_on_pass
+    saved_stop_inact = getattr(bt, "_stop_on_inactivity", False)
     saved_ignore = bt._ignore_target_pause
     bt._stop_on_halt = True
     bt._stop_on_pass = True
+    bt._stop_on_inactivity = True
     bt._ignore_target_pause = False
+    tf_td = getattr(bt, "timeframe_td", timedelta(minutes=5))
 
     profs = build_program_profiles(
         initial_balance=initial_balance,
@@ -3663,6 +3763,9 @@ def run_sequential_program_cohorts(
             res = copy.deepcopy(memo[exact_key])
             bt.prop_pass_dt = datetime.fromisoformat(res["pass_dt"]) if res.get("pass_dt") else None
             bt.prop_halt_dt = datetime.fromisoformat(res["halt_dt"]) if res.get("halt_dt") else None
+            bt.prop_inactivity_dt = (
+                datetime.fromisoformat(res["inactivity_dt"]) if res.get("inactivity_dt") else None
+            )
             return res
         if prof["phase_id"] == "funded":
             clean_key = ("funded_clean", u_start, u_end)
@@ -3673,6 +3776,11 @@ def run_sequential_program_cohorts(
                 )
                 bt.prop_halt_dt = (
                     datetime.fromisoformat(res["halt_dt"]) if res.get("halt_dt") else None
+                )
+                bt.prop_inactivity_dt = (
+                    datetime.fromisoformat(res["inactivity_dt"])
+                    if res.get("inactivity_dt")
+                    else None
                 )
                 return res
         bt._prop_profile = copy.deepcopy(prof)
@@ -3731,7 +3839,8 @@ def run_sequential_program_cohorts(
                 and s_utc <= prev_os_first_enter_dt
                 and (prev_os_first_enter_dt - prev_os_anchor_dt) < timedelta(days=30)
                 and s_day_str in prev_os_unpaused_days
-                and prev_os_eval["outcome"] in ("PASS", "HALT_INTERNAL_GUARD", "FAIL_OFFICIAL")
+                and prev_os_eval["outcome"]
+                in ("PASS", "HALT_INTERNAL_GUARD", "FAIL_OFFICIAL", "OPEN_END")
             ):
                 delta_days = (s_utc - prev_os_anchor_dt).total_seconds() / 86400.0
                 os_q_days = (
@@ -3786,7 +3895,7 @@ def run_sequential_program_cohorts(
                 os_funded = None
                 os_days_to_payout = None
                 if os_eval["outcome"] == "PASS" and bt.prop_pass_dt is not None:
-                    f_start = _to_utc(bt.prop_pass_dt) + timedelta(minutes=5)
+                    f_start = _next_timeframe_boundary(bt.prop_pass_dt, tf_td)
                     if f_start < _to_utc(max_date):
                         os_funded = _run_phase_memoized(profs["one_step_funded"], f_start, max_date)
                         if os_funded["outcome"] == "PASS":
@@ -3803,10 +3912,18 @@ def run_sequential_program_cohorts(
                     "days_to_first_payout": os_days_to_payout,
                     "max_daily_dd_wick": os_eval["max_daily_dd_wick"],
                     "max_overall_dd_wick": os_eval["max_overall_dd_wick"],
-                    "official_daily_breach_wick_bars": os_eval["official_daily_breach_wick_bars"],
+                    "funded_max_daily_dd_wick": (
+                        os_funded["max_daily_dd_wick"] if os_funded else None
+                    ),
+                    "funded_max_overall_dd_wick": (
+                        os_funded["max_overall_dd_wick"] if os_funded else None
+                    ),
+                    "official_daily_breach_wick_bars": os_eval["official_daily_breach_wick_bars"]
+                    + (os_funded["official_daily_breach_wick_bars"] if os_funded else 0),
                     "official_overall_breach_wick_bars": os_eval[
                         "official_overall_breach_wick_bars"
-                    ],
+                    ]
+                    + (os_funded["official_overall_breach_wick_bars"] if os_funded else 0),
                     "shock_1coin_50_breach_bars": os_eval["shock_1coin_50_breach_bars"],
                 }
                 one_step_cohorts.append(os_row)
@@ -3828,7 +3945,8 @@ def run_sequential_program_cohorts(
                 and s_utc <= prev_ts_first_enter_dt
                 and (prev_ts_first_enter_dt - prev_ts_anchor_dt) < timedelta(days=30)
                 and s_day_str in prev_ts_unpaused_days
-                and prev_ts_p1["outcome"] in ("PASS", "HALT_INTERNAL_GUARD", "FAIL_OFFICIAL")
+                and prev_ts_p1["outcome"]
+                in ("PASS", "HALT_INTERNAL_GUARD", "FAIL_OFFICIAL", "OPEN_END")
             ):
                 delta_days = (s_utc - prev_ts_anchor_dt).total_seconds() / 86400.0
                 ts_row = dict(prev_ts_row)
@@ -3903,7 +4021,7 @@ def run_sequential_program_cohorts(
                 ts_days_to_payout = None
                 ts_outcome = ts_p1["outcome"]
                 if ts_p1["outcome"] == "PASS" and bt.prop_pass_dt is not None:
-                    p2_start = _to_utc(bt.prop_pass_dt) + timedelta(minutes=5)
+                    p2_start = _next_timeframe_boundary(bt.prop_pass_dt, tf_td)
                     if p2_start < _to_utc(max_date):
                         ts_p2 = _run_phase_memoized(profs["two_step_phase2"], p2_start, max_date)
                         ts_outcome = ts_p2["outcome"]
@@ -3911,7 +4029,7 @@ def run_sequential_program_cohorts(
                             ts_days_to_qualify = round(
                                 ts_p1["days_elapsed"] + ts_p2["days_elapsed"], 2
                             )
-                            f_start = _to_utc(bt.prop_pass_dt) + timedelta(minutes=5)
+                            f_start = _next_timeframe_boundary(bt.prop_pass_dt, tf_td)
                             if f_start < _to_utc(max_date):
                                 ts_funded = _run_phase_memoized(
                                     profs["two_step_funded"], f_start, max_date
@@ -3940,10 +4058,18 @@ def run_sequential_program_cohorts(
                     "max_overall_dd_wick": max(
                         ts_p1["max_overall_dd_wick"], ts_p2["max_overall_dd_wick"] if ts_p2 else 0.0
                     ),
+                    "funded_max_daily_dd_wick": (
+                        ts_funded["max_daily_dd_wick"] if ts_funded else None
+                    ),
+                    "funded_max_overall_dd_wick": (
+                        ts_funded["max_overall_dd_wick"] if ts_funded else None
+                    ),
                     "official_daily_breach_wick_bars": ts_p1["official_daily_breach_wick_bars"]
-                    + (ts_p2["official_daily_breach_wick_bars"] if ts_p2 else 0),
+                    + (ts_p2["official_daily_breach_wick_bars"] if ts_p2 else 0)
+                    + (ts_funded["official_daily_breach_wick_bars"] if ts_funded else 0),
                     "official_overall_breach_wick_bars": ts_p1["official_overall_breach_wick_bars"]
-                    + (ts_p2["official_overall_breach_wick_bars"] if ts_p2 else 0),
+                    + (ts_p2["official_overall_breach_wick_bars"] if ts_p2 else 0)
+                    + (ts_funded["official_overall_breach_wick_bars"] if ts_funded else 0),
                     "shock_1coin_50_breach_bars": ts_p1["shock_1coin_50_breach_bars"]
                     + (ts_p2["shock_1coin_50_breach_bars"] if ts_p2 else 0),
                 }
@@ -3966,6 +4092,7 @@ def run_sequential_program_cohorts(
         bt._prop_profile = saved_profile
         bt._stop_on_halt = saved_stop_halt
         bt._stop_on_pass = saved_stop_pass
+        bt._stop_on_inactivity = saved_stop_inact
         bt._ignore_target_pause = saved_ignore
 
     def _summarize_seq(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -3976,7 +4103,12 @@ def run_sequential_program_cohorts(
         ]
         open_end_cnt = sum(1 for r in rows if r["eval_outcome"] == "OPEN_END")
         resolved_cnt = max(0, n - open_end_cnt)
-        return {
+        funded_started_cnt = sum(1 for r in rows if r.get("funded_1st_payout_outcome") is not None)
+        funded_open_end_cnt = sum(
+            1 for r in rows if r.get("funded_1st_payout_outcome") == "OPEN_END"
+        )
+        funded_resolved_cnt = max(0, funded_started_cnt - funded_open_end_cnt)
+        out_summary: dict[str, Any] = {
             "total_cohorts": n,
             "resolved_cohorts": resolved_cnt,
             "qualified_count": len(q_days),
@@ -3986,6 +4118,45 @@ def run_sequential_program_cohorts(
             ),
             "first_payout_count": len(p_days),
             "first_payout_rate_pct": round(100.0 * len(p_days) / n, 1) if n else 0.0,
+            "funded_started_count": funded_started_cnt,
+            "funded_resolved_count": funded_resolved_cnt,
+            "funded_resolved_payout_rate_pct": (
+                round(100.0 * len(p_days) / funded_resolved_cnt, 1)
+                if funded_resolved_cnt
+                else None
+            ),
+            "funded_fail_official": sum(
+                1 for r in rows if r.get("funded_1st_payout_outcome") == "FAIL_OFFICIAL"
+            ),
+            "funded_fail_inactivity_30d": sum(
+                1 for r in rows if r.get("funded_1st_payout_outcome") == "FAIL_INACTIVITY_30D"
+            ),
+            "funded_halt_internal_guard": sum(
+                1 for r in rows if r.get("funded_1st_payout_outcome") == "HALT_INTERNAL_GUARD"
+            ),
+            "funded_open_end": funded_open_end_cnt,
+            "funded_worst_daily_dd_wick": round(
+                max(
+                    (
+                        float(r["funded_max_daily_dd_wick"])
+                        for r in rows
+                        if r.get("funded_max_daily_dd_wick") is not None
+                    ),
+                    default=0.0,
+                ),
+                2,
+            ),
+            "funded_worst_overall_dd_wick": round(
+                max(
+                    (
+                        float(r["funded_max_overall_dd_wick"])
+                        for r in rows
+                        if r.get("funded_max_overall_dd_wick") is not None
+                    ),
+                    default=0.0,
+                ),
+                2,
+            ),
             "fail_official": sum(1 for r in rows if r["eval_outcome"] == "FAIL_OFFICIAL"),
             "fail_inactivity_30d": sum(
                 1 for r in rows if r["eval_outcome"] == "FAIL_INACTIVITY_30D"
@@ -4012,6 +4183,26 @@ def run_sequential_program_cohorts(
             ),
             "total_shock_1coin_50_breach_bars": sum(r["shock_1coin_50_breach_bars"] for r in rows),
         }
+        if any("p1_outcome" in r for r in rows):
+            out_summary.update(
+                {
+                    "p1_qualified_count": sum(1 for r in rows if r.get("p1_outcome") == "PASS"),
+                    "p1_fail_inactivity_30d": sum(
+                        1 for r in rows if r.get("p1_outcome") == "FAIL_INACTIVITY_30D"
+                    ),
+                    "p1_halt_internal_guard": sum(
+                        1 for r in rows if r.get("p1_outcome") == "HALT_INTERNAL_GUARD"
+                    ),
+                    "p2_fail_inactivity_30d": sum(
+                        1 for r in rows if r.get("p2_outcome") == "FAIL_INACTIVITY_30D"
+                    ),
+                    "p2_halt_internal_guard": sum(
+                        1 for r in rows if r.get("p2_outcome") == "HALT_INTERNAL_GUARD"
+                    ),
+                    "p2_open_end": sum(1 for r in rows if r.get("p2_outcome") == "OPEN_END"),
+                }
+            )
+        return out_summary
 
     return {
         "one_step_summary": _summarize_seq(one_step_cohorts),
@@ -4175,6 +4366,7 @@ def _execute_scenario(
     if cohort_step_days > 0:
         bt._stop_on_halt = True
         bt._stop_on_pass = True
+        bt._stop_on_inactivity = True
         cur_start = _to_utc(min_date)
         last_cohort_start = _to_utc(max_date) - timedelta(days=30)
         while cur_start <= last_cohort_start:
@@ -5029,6 +5221,12 @@ def main():
         help="Optional subset of candidate IDs from DEFAULT_MONEY_GRID / NATURAL_NFIX8_GRID to run.",
     )
     parser.add_argument("--overwrite-suite", action="store_true", default=False)
+    parser.add_argument(
+        "--prepare-cache-only",
+        action="store_true",
+        default=False,
+        help="Preprocess and persist indicator cache for the selected universe, then exit immediately.",
+    )
     parser.add_argument("--cache-dir", default="")
     parser.add_argument("--chunk-size", type=int, default=8)
     parser.add_argument("--keep-deepcopy", action="store_true", default=False)
@@ -5064,6 +5262,9 @@ def main():
             obj if isinstance(obj, LocalTrade) else _orig_sw_deepcopy(obj, *a, **kw)
         )
     res = run_suite(args)
+    if getattr(args, "prepare_cache_only", False):
+        print(json.dumps(res, indent=2), flush=True)
+        return
     if args.grid_json:
         for row in res.get("candidates", []):
             c = row["candidate"]

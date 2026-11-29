@@ -34,6 +34,12 @@ STRUCTURAL_BLACKLIST_PATTERNS = (
     r".*(UP|DOWN|3L|3S)/.*",
 )
 
+OBJECTIVE_MEME_POLITICAL_FAN_PATTERNS = (
+    r"(1000.*|SHIB1000|PEPE|PEPECOIN|BONK|WIF|FLOKI|FARTCOIN|POPCAT|BOME|MOG|SPX|GIGA|PNUT|MEME|MEMEFI|BRETT|NEIRO|NEIROETH|MOODENG|GOAT|ACT|CHILLGUY|FWOG|MICHI|PONKE|MYRO|SLERF|MEW|TURBO|BABYDOGE|DOGS|CATI|HMSTR|NOT|BAN|BANANAS31|MUBARAK|BROCCOLI.*|TST|TSTBSC|PUMPFUN|PIPPIN|PENGU|ANIME|DOOD)/.*",
+    r"(TRUMP|MELANIA|MAGA|MAGAETH|TREMP|BODEN|STRUMP|TOOKER|TMANIA|BOBBY|BABYTRUMP|PTTRUMP|DTI|TRUMPIE|MAGAPEPE|PEPEMAGA|WLFI|DOGEGOV|JAILSTOOL|YZY|GME)/.*",
+    r"(ACM|AFA|ALA|ALL|ALPINE|APL|ASR|ATM|BAR|CAI|CITY|FOR|GAL|GOZ|IBFK|JUV|LEG|LOCK-1|NAVI|NOV|PFL|PSG|ROUSH|STV|TH|TRA|UCH|UFC|YBO)/.*",
+)
+
 PAIRLIST_PRESETS: dict[str, dict[str, Any]] = {
     "base": {
         "number_assets": 40,
@@ -58,6 +64,36 @@ PAIRLIST_PRESETS: dict[str, dict[str, Any]] = {
         "min_market_cap_usdt": 500_000_000.0,
         "max_volatility": 0.35,
         "max_rate_of_change": 0.60,
+    },
+}
+
+CERTIFICATION_PRESETS: dict[str, dict[str, Any]] = {
+    "base_top60": {
+        "number_assets": 60,
+        "min_value_usdt": 20_000_000.0,
+        "min_days_listed": 60,
+        "min_market_cap_usdt": 100_000_000.0,
+        "max_volatility": 0.50,
+        "max_rate_of_change": 0.85,
+        "exclude_meme_political_fan": False,
+    },
+    "base_nomeme": {
+        "number_assets": 40,
+        "min_value_usdt": 20_000_000.0,
+        "min_days_listed": 60,
+        "min_market_cap_usdt": 100_000_000.0,
+        "max_volatility": 0.50,
+        "max_rate_of_change": 0.85,
+        "exclude_meme_political_fan": True,
+    },
+    "base_top60_nomeme": {
+        "number_assets": 60,
+        "min_value_usdt": 20_000_000.0,
+        "min_days_listed": 60,
+        "min_market_cap_usdt": 100_000_000.0,
+        "max_volatility": 0.50,
+        "max_rate_of_change": 0.85,
+        "exclude_meme_political_fan": True,
     },
 }
 
@@ -402,6 +438,7 @@ def build_point_in_time_schedule(
     lookback_days: int = 10,
     anti_survivorship: bool = False,
     include_archived_delisted: bool = False,
+    exclude_meme_political_fan: bool = False,
     mcap_mode: str = "strict",
     coingecko_mcap_map: dict[str, float] | None = None,
     fetch_coingecko: bool = False,
@@ -413,12 +450,16 @@ def build_point_in_time_schedule(
     if resolution not in ("1d", "1h"):
         raise ValueError(f"Unsupported resolution: {resolution}")
     cfg = json.loads(config_path.read_text(encoding="utf-8"))
-    # In anti-survivorship mode, never apply today's discretionary altcoin blacklist.
-    patterns = (
-        STRUCTURAL_BLACKLIST_PATTERNS
-        if anti_survivorship
-        else cfg.get("exchange", {}).get("pair_blacklist", [])
-    )
+    # In anti-survivorship mode, never apply today's discretionary altcoin blacklist;
+    # optional objective category exclusion removes only meme/political/fan-token patterns.
+    if anti_survivorship:
+        patterns = (
+            (*STRUCTURAL_BLACKLIST_PATTERNS, *OBJECTIVE_MEME_POLITICAL_FAN_PATTERNS)
+            if exclude_meme_political_fan
+            else STRUCTURAL_BLACKLIST_PATTERNS
+        )
+    else:
+        patterns = cfg.get("exchange", {}).get("pair_blacklist", [])
     blacklist_patterns = [re.compile(pat) for pat in patterns]
     if offline_instruments_fallback:
         instruments = fetch_or_load_bybit_instruments(allow_offline_empty=True)
@@ -703,6 +744,10 @@ def build_point_in_time_schedule(
         )
     if used_offline_inst_fallback:
         limitations.append("Offline mode: Bybit instruments.json unavailable; instrument-tag gate bypassed.")
+    if exclude_meme_political_fan:
+        limitations.append(
+            "Objective category filter applied before VolumePairList Top-N: meme, political/celebrity, and sports fan tokens excluded."
+        )
 
     cov_diag: dict[str, Any] = {
         "resolution": resolution,
@@ -738,6 +783,7 @@ def build_point_in_time_schedule(
         "limitations": limitations,
         "anti_survivorship": anti_survivorship,
         "include_archived_delisted": include_archived_delisted,
+        "exclude_meme_political_fan": bool(exclude_meme_political_fan),
         "mcap_mode": mcap_mode,
         "mcap_provenance_counts": dict(sorted(mcap_provenance.items())),
         "archived_delisted_included": sorted(archived_included),
@@ -752,6 +798,7 @@ def build_point_in_time_schedule(
             "max_rate_of_change": max_rate_of_change,
             "lookback_days": lookback_days,
             "resolution": resolution,
+            "exclude_meme_political_fan": bool(exclude_meme_political_fan),
         },
         "ever_whitelisted_2y": sorted(ever_2y),
         "ever_whitelisted_3y": sorted(ever_all),
@@ -773,6 +820,17 @@ def main() -> None:
     parser.add_argument("--max-roc", type=float, default=0.85)
     parser.add_argument("--anti-survivorship", action="store_true")
     parser.add_argument("--include-archived-delisted", action="store_true")
+    parser.add_argument(
+        "--exclude-meme-political-fan",
+        action="store_true",
+        help="Exclude objective meme, political/celebrity, and fan-token patterns before Top-N volume ranking.",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=("", *PAIRLIST_PRESETS.keys(), *CERTIFICATION_PRESETS.keys()),
+        default="",
+        help="Optional named preset overriding filter thresholds for single-file --output.",
+    )
     parser.add_argument("--mcap-mode", choices=("strict", "hybrid", "none"), default="strict")
     parser.add_argument("--resolution", choices=("1d", "1h"), default="1d")
     parser.add_argument("--fetch-coingecko", action="store_true")
@@ -849,18 +907,25 @@ def main() -> None:
             )
         return
 
+    all_presets = {**PAIRLIST_PRESETS, **CERTIFICATION_PRESETS}
+    pcfg = all_presets.get(args.preset) if args.preset else None
     payload = build_point_in_time_schedule(
         config_path=Path(args.config),
         start_iso=args.start,
         end_iso=args.end,
-        number_assets=args.number_assets,
-        min_value_usdt=args.min_value,
-        min_days_listed=args.min_days_listed,
-        min_market_cap_usdt=args.min_market_cap,
-        max_volatility=args.max_volatility,
-        max_rate_of_change=args.max_roc,
+        number_assets=pcfg["number_assets"] if pcfg else args.number_assets,
+        min_value_usdt=pcfg["min_value_usdt"] if pcfg else args.min_value,
+        min_days_listed=pcfg["min_days_listed"] if pcfg else args.min_days_listed,
+        min_market_cap_usdt=pcfg["min_market_cap_usdt"] if pcfg else args.min_market_cap,
+        max_volatility=pcfg["max_volatility"] if pcfg else args.max_volatility,
+        max_rate_of_change=pcfg["max_rate_of_change"] if pcfg else args.max_roc,
         anti_survivorship=args.anti_survivorship,
         include_archived_delisted=args.include_archived_delisted,
+        exclude_meme_political_fan=(
+            bool(pcfg.get("exclude_meme_political_fan", False))
+            if pcfg
+            else args.exclude_meme_political_fan
+        ),
         mcap_mode=args.mcap_mode,
         fetch_coingecko=args.fetch_coingecko,
         offline_instruments_fallback=args.offline_instruments_fallback,

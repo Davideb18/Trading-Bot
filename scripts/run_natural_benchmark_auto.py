@@ -609,6 +609,7 @@ def safe(row):
                 key
                 in (
                     "fail_official",
+                    "funded_fail_official",
                     "funded_margin_gt_25pct_bars",
                     "funded_notional_gt_2x_bars",
                     "official_daily_breach_wick_bars",

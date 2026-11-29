@@ -77,6 +77,12 @@ logger = logging.getLogger("HyroTrader.RiskManagerProp")
 FREQTRADE_API_URL = os.getenv("FREQTRADE_API_URL", "http://127.0.0.1:8088/api/v1")
 FREQTRADE_USERNAME = os.getenv("FREQTRADE_USERNAME", "")
 FREQTRADE_PASSWORD = os.getenv("FREQTRADE_PASSWORD", "")
+LLM_SENTINEL_ENABLED = os.getenv("PROP_LLM_SENTINEL_ENABLED", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+MACRO_GUARD_MODE = os.getenv("PROP_MACRO_GUARD_MODE", "standard").strip().lower()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
 # Prioritize high-quota lite models for Free-Tier stability
@@ -942,8 +948,15 @@ class RiskManager(RiskGuard):
         self.rules_api = FreqtradeAPIClient(FREQTRADE_API_URL, FREQTRADE_USERNAME, FREQTRADE_PASSWORD)
         self.inactivity_keepalive_enabled = False
         self._alert_timestamps: dict[str, float] = {}
-        self.sentiment = SentimentAnalyzer(GEMINI_API_KEY)
-        self.macro_monitor = BinanceMacroMonitor()
+        self.llm_sentinel_enabled = bool(LLM_SENTINEL_ENABLED)
+        self.sentiment = SentimentAnalyzer(GEMINI_API_KEY) if self.llm_sentinel_enabled else None
+        macro_mode = str(MACRO_GUARD_MODE).strip().lower()
+        if macro_mode not in ("standard", "wide", "off"):
+            raise ValueError(
+                f"Invalid PROP_MACRO_GUARD_MODE={macro_mode!r}; expected 'standard', 'wide', or 'off'"
+            )
+        self.macro_guard_mode = macro_mode
+        self.macro_monitor = BinanceMacroMonitor() if self.macro_guard_mode != "off" else None
         signal.signal(signal.SIGTERM, self._handle_shutdown)
         signal.signal(signal.SIGINT, self._handle_shutdown)
 
@@ -967,18 +980,31 @@ class RiskManager(RiskGuard):
             logger.debug("Telegram alert delivery failed (%s): %s", key, type(exc).__name__)
 
     def _macro_loop(self):
+        mode = getattr(self, "macro_guard_mode", "standard")
+        if mode == "off":
+            self.request_macro_pause(False)
+            return
+        recover_1h, recover_24h = (-3.0, -7.0) if mode == "wide" else (-2.5, -6.0)
         clean_streak = 0
         while not self._shutdown.is_set():
             try:
                 metrics = self.macro_monitor.get_metrics()
                 notifier = getattr(self, "_notify_telegram", None)
-                if market_crash(metrics):
+                crashed = (
+                    any(
+                        finite_number(metrics.get(key)) and metrics[key] <= limit
+                        for key, limit in (("btc_1h_pct", -5.0), ("btc_24h_pct", -10.0))
+                    )
+                    if mode == "wide"
+                    else market_crash(metrics)
+                )
+                if crashed:
                     clean_streak = 0
                     self.request_macro_pause(True)
                     if notifier:
                         notifier(
                             "macro_crash",
-                            f"⚠️ HyroTrader BTC Macro Pause triggered: 1h={metrics.get('btc_1h_pct'):+.2f}%, "
+                            f"⚠️ HyroTrader BTC Macro Pause triggered ({mode}): 1h={metrics.get('btc_1h_pct'):+.2f}%, "
                             f"24h={metrics.get('btc_24h_pct'):+.2f}%",
                             min_interval_sec=1800.0,
                         )
@@ -986,7 +1012,7 @@ class RiskManager(RiskGuard):
                     clean_streak = 0
                     logger.warning("Macro prices unavailable across all venues; pausing entries until metrics recover")
                     self.request_macro_pause(True)
-                elif metrics["btc_1h_pct"] > -2.5 and metrics["btc_24h_pct"] > -6.0:
+                elif metrics["btc_1h_pct"] > recover_1h and metrics["btc_24h_pct"] > recover_24h:
                     clean_streak += 1
                     if clean_streak >= 2:
                         self.request_macro_pause(False)
@@ -999,6 +1025,8 @@ class RiskManager(RiskGuard):
             self._shutdown.wait(30)
 
     def _llm_sentinel_loop(self):
+        if not self.llm_sentinel_enabled or self.sentiment is None:
+            return
         while not self._shutdown.is_set():
             try:
                 # No Freqtrade client access or state mutations in the LLM worker.
@@ -1422,8 +1450,20 @@ class RiskManager(RiskGuard):
             self._shutdown.wait(60)
 
     def run(self):
-        threading.Thread(target=self._macro_loop, daemon=True, name="Macro-Guard").start()
-        threading.Thread(target=self._llm_sentinel_loop, daemon=True, name="LLM-Advisory").start()
+        if getattr(self, "macro_guard_mode", "standard") != "off":
+            threading.Thread(target=self._macro_loop, daemon=True, name="Macro-Guard").start()
+        else:
+            self.request_macro_pause(False)
+            logger.info(
+                "Macro-Guard disabled (PROP_MACRO_GUARD_MODE=off); native NFIX8 protections active."
+            )
+        if self.llm_sentinel_enabled and self.sentiment is not None:
+            threading.Thread(target=self._llm_sentinel_loop, daemon=True, name="LLM-Advisory").start()
+        else:
+            logger.info(
+                "LLM advisory sentinel disabled (PROP_LLM_SENTINEL_ENABLED=false); "
+                "deterministic RiskGuard & HyroTrader rules active."
+            )
         threading.Thread(target=self._hyrotrader_rules_loop, daemon=True, name="HyroTrader-Rules").start()
         try:
             super().run()

@@ -268,3 +268,68 @@ def test_hourly_schedule_enforces_zero_lookahead_rolling_volume_and_delist_cutof
     # At 16:00 and 17:00 UTC BBB has no execution data: do not admit a new trade after delisting.
     assert wl_at(17) == ["AAA/USDT:USDT"]
 
+
+def test_exclude_meme_political_fan_filters_before_top_n_without_crowding(tmp_path, monkeypatch):
+    fut = tmp_path / "futures"
+    fut.mkdir()
+    monkeypatch.setattr(prep, "FORENSIC_DIR", tmp_path)
+    monkeypatch.setattr(prep, "FUTURES_DIR", fut)
+    valid_inst = {
+        "contractType": "LinearPerpetual",
+        "quoteCoin": "USDT",
+        "settleCoin": "USDT",
+        "symbolType": "",
+        "tags": [],
+    }
+    monkeypatch.setattr(
+        prep,
+        "fetch_or_load_bybit_instruments",
+        lambda: {"TRUMP": valid_inst, "PEPE": valid_inst, "SOL": valid_inst},
+    )
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"exchange": {"pair_blacklist": []}}), encoding="utf-8")
+
+    days = pd.date_range("2025-01-01", periods=12, freq="1D", tz="UTC")
+    prices = np.linspace(100.0, 105.0, 12)
+    for sym, vol in (("TRUMP", 2_000_000.0), ("PEPE", 1_500_000.0), ("SOL", 500_000.0)):
+        df_1d = pd.DataFrame(
+            {
+                "date": days,
+                "open": prices,
+                "high": prices + 1.0,
+                "low": prices - 1.0,
+                "close": prices,
+                "volume": vol,
+            }
+        )
+        df_1d.to_feather(fut / f"{sym}_USDT_USDT-1d-futures.feather")
+        df_1d.to_feather(fut / f"{sym}_USDT_USDT-5m-futures.feather")
+
+    # With number_assets=1, pure math picks TRUMP (#1 volume); nomeme excludes TRUMP & PEPE before Top-1 so SOL enters!
+    pure = prep.build_point_in_time_schedule(
+        config_path=cfg,
+        start_iso="2025-01-13",
+        end_iso="2025-01-13",
+        number_assets=1,
+        min_days_listed=10,
+        min_value_usdt=20_000_000.0,
+        anti_survivorship=True,
+        exclude_meme_political_fan=False,
+        mcap_mode="none",
+    )
+    assert list(pure["schedule"].values()) == [["TRUMP/USDT:USDT"]]
+
+    nomeme = prep.build_point_in_time_schedule(
+        config_path=cfg,
+        start_iso="2025-01-13",
+        end_iso="2025-01-13",
+        number_assets=1,
+        min_days_listed=10,
+        min_value_usdt=20_000_000.0,
+        anti_survivorship=True,
+        exclude_meme_political_fan=True,
+        mcap_mode="none",
+    )
+    assert nomeme["exclude_meme_political_fan"] is True
+    assert list(nomeme["schedule"].values()) == [["SOL/USDT:USDT"]]
+

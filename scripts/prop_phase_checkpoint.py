@@ -67,7 +67,12 @@ def phase_checkpoint(function):
                           ("bt", "self", "cfg", "profile", "ohclv_lists", "analyzed_dfs")},
         }
         if not continuous:
-            context["flags"] = [bt._stop_on_halt, bt._stop_on_pass, bt._ignore_target_pause]
+            context["flags"] = [
+                bt._stop_on_halt,
+                bt._stop_on_pass,
+                bt._ignore_target_pause,
+                getattr(bt, "_stop_on_inactivity", False),
+            ]
         path = root / (digest(context) + ".json")
         if path.exists():
             result = json.loads(path.read_text(encoding="utf-8"))
@@ -75,8 +80,9 @@ def phase_checkpoint(function):
                 bt._prop_profile = copy.deepcopy(profile)
                 bt._stop_on_halt = False
                 bt._stop_on_pass = False
+                bt._stop_on_inactivity = False
                 bt._ignore_target_pause = values["ignore_target_pause"]
-            for field in ("pass_dt", "halt_dt", "first_enter_attempt_ts"):
+            for field in ("pass_dt", "halt_dt", "inactivity_dt", "first_enter_attempt_ts"):
                 value = result.get(field)
                 setattr(bt, "prop_" + field, datetime.fromisoformat(value) if value else None)
             logging.getLogger("prop_backtest_1to1").info("Resumed completed phase %s", path.name)

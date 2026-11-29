@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -37,16 +39,43 @@ class DetailArrayCache:
 
     def save(self, key, entry):
         timestamps, ohlc, complete = self.paths(key)
+        if complete.exists():
+            loaded = self.load(key)
+            if loaded is not None:
+                return loaded
+        uniq = f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         for path, array in zip((timestamps, ohlc), entry):
-            temporary = path.with_suffix(path.suffix + ".tmp")
-            with temporary.open("wb") as stream:
-                np.save(stream, array, allow_pickle=False)
-            _replace_atomic(temporary, path)
+            if complete.exists():
+                loaded = self.load(key)
+                if loaded is not None:
+                    return loaded
+            temporary = path.with_name(path.name + uniq)
+            try:
+                with temporary.open("wb") as stream:
+                    np.save(stream, array, allow_pickle=False)
+                try:
+                    _replace_atomic(temporary, path)
+                except PermissionError:
+                    # On Windows, another worker may already have mapped `path` after publishing `.complete`.
+                    if complete.exists() and path.exists():
+                        loaded = self.load(key)
+                        if loaded is not None:
+                            return loaded
+                    raise
+            finally:
+                temporary.unlink(missing_ok=True)
         # Publish only after both exact arrays are fully written.
-        temporary = complete.with_suffix(".tmp")
-        temporary.write_text(
-            "Normalized by Freqtrade; includes its existing missing-bar treatment.\n",
-            encoding="utf-8",
-        )
-        _replace_atomic(temporary, complete)
+        temporary = complete.with_name(complete.name + uniq)
+        try:
+            temporary.write_text(
+                "Normalized by Freqtrade; includes its existing missing-bar treatment.\n",
+                encoding="utf-8",
+            )
+            try:
+                _replace_atomic(temporary, complete)
+            except PermissionError:
+                if not complete.exists():
+                    raise
+        finally:
+            temporary.unlink(missing_ok=True)
         return self.load(key)
