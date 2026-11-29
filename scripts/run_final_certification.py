@@ -443,6 +443,8 @@ def evaluate_go_no_go(
     off_daily_usd = 250.0 if is_two else 200.0
     off_overall_usd = 500.0 if is_two else 400.0
 
+    tr_10 = row_10["train_1y_funded" + sfx]
+    tr_28 = row_28["train_1y_funded" + sfx]
     f2_10 = row_10["full_2y_continuous_funded" + sfx]
     f2_28 = row_28["full_2y_continuous_funded" + sfx]
     oos_10 = row_10["oos_1y_funded" + sfx]
@@ -455,27 +457,30 @@ def evaluate_go_no_go(
     aut_28 = row_28["autumn_2026_daily_crash_sweep"][program + "_summary"]
 
     def _program_zero_official_breach(
-        f2_win: dict[str, Any],
-        seq_sum: dict[str, Any],
-        oct_sum: dict[str, Any],
-        aut_sum: dict[str, Any],
+        wins: tuple[dict[str, Any], ...],
+        summaries: tuple[dict[str, Any], ...],
     ) -> bool:
-        return (
-            int(seq_sum.get("fail_official", 0)) == 0
-            and int(seq_sum.get("funded_fail_official", 0)) == 0
-            and int(oct_sum.get("fail_official", 0)) == 0
-            and int(aut_sum.get("fail_official", 0)) == 0
-            and int(seq_sum.get("total_official_daily_breach_wick_bars", 0)) == 0
-            and int(seq_sum.get("total_official_overall_breach_wick_bars", 0)) == 0
-            and int(f2_win.get("official_daily_breach_wick_bars", 0)) == 0
-            and int(f2_win.get("official_overall_breach_wick_bars", 0)) == 0
-            and int(f2_win.get("funded_notional_gt_2x_bars", 0)) == 0
-            and f2_win.get("official_breach_close") is None
-            and f2_win.get("official_breach_wick") is None
-        )
+        for s in summaries:
+            if (
+                int(s.get("fail_official", 0)) != 0
+                or int(s.get("funded_fail_official", 0)) != 0
+                or int(s.get("total_official_daily_breach_wick_bars", 0)) != 0
+                or int(s.get("total_official_overall_breach_wick_bars", 0)) != 0
+            ):
+                return False
+        for w in wins:
+            if (
+                int(w.get("official_daily_breach_wick_bars", 0)) != 0
+                or int(w.get("official_overall_breach_wick_bars", 0)) != 0
+                or int(w.get("funded_notional_gt_2x_bars", 0)) != 0
+                or w.get("official_breach_close") is not None
+                or w.get("official_breach_wick") is not None
+            ):
+                return False
+        return True
 
-    safe_10 = _program_zero_official_breach(f2_10, seq_10, oct_10, aut_10)
-    safe_28 = _program_zero_official_breach(f2_28, seq_28, oct_28, aut_28)
+    safe_10 = _program_zero_official_breach((tr_10, oos_10, f2_10), (seq_10, oct_10, aut_10))
+    safe_28 = _program_zero_official_breach((tr_28, oos_28, f2_28), (seq_28, oct_28, aut_28))
 
     margin_bars = sum(
         int(r[w + sfx].get("funded_margin_gt_25pct_bars", 0))
@@ -483,22 +488,31 @@ def evaluate_go_no_go(
         for w in ("train_1y_funded", "oos_1y_funded", "full_2y_continuous_funded")
     )
 
-    halts_10 = int(seq_10.get("halt_internal_guard", 0)) + int(
-        seq_10.get("funded_halt_internal_guard", 0)
+    halts_10 = max(
+        int(seq_10.get("halt_internal_guard", 0)) + int(seq_10.get("funded_halt_internal_guard", 0)),
+        int(oct_10.get("halt_internal_guard", 0)) + int(oct_10.get("funded_halt_internal_guard", 0)),
+        int(aut_10.get("halt_internal_guard", 0)) + int(aut_10.get("funded_halt_internal_guard", 0)),
     )
-    halts_28 = int(seq_28.get("halt_internal_guard", 0)) + int(
-        seq_28.get("funded_halt_internal_guard", 0)
+    halts_28 = max(
+        int(seq_28.get("halt_internal_guard", 0)) + int(seq_28.get("funded_halt_internal_guard", 0)),
+        int(oct_28.get("halt_internal_guard", 0)) + int(oct_28.get("funded_halt_internal_guard", 0)),
+        int(aut_28.get("halt_internal_guard", 0)) + int(aut_28.get("funded_halt_internal_guard", 0)),
     )
     res_28 = max(1, int(seq_28.get("resolved_cohorts", 0)))
     halt_28_pct = 100.0 * halts_28 / res_28
 
     inact_10 = (
-        int(seq_10.get("fail_inactivity_30d", 0))
-        + int(seq_10.get("funded_fail_inactivity_30d", 0))
+        max(
+            int(seq_10.get("fail_inactivity_30d", 0)) + int(seq_10.get("funded_fail_inactivity_30d", 0)),
+            int(oct_10.get("fail_inactivity_30d", 0)) + int(oct_10.get("funded_fail_inactivity_30d", 0)),
+            int(aut_10.get("fail_inactivity_30d", 0)) + int(aut_10.get("funded_fail_inactivity_30d", 0)),
+        )
         + (1 if f2_10.get("inactivity_30d_breach") else 0)
     )
-    inact_28 = int(seq_28.get("fail_inactivity_30d", 0)) + int(
-        seq_28.get("funded_fail_inactivity_30d", 0)
+    inact_28 = max(
+        int(seq_28.get("fail_inactivity_30d", 0)) + int(seq_28.get("funded_fail_inactivity_30d", 0)),
+        int(oct_28.get("fail_inactivity_30d", 0)) + int(oct_28.get("funded_fail_inactivity_30d", 0)),
+        int(aut_28.get("fail_inactivity_30d", 0)) + int(aut_28.get("funded_fail_inactivity_30d", 0)),
     )
     inact_28_pct = 100.0 * inact_28 / res_28
 
@@ -511,26 +525,38 @@ def evaluate_go_no_go(
         float(f2_10.get("max_daily_dd_wick", 0.0)),
         float(seq_10.get("worst_daily_dd_wick", 0.0)),
         float(seq_10.get("funded_worst_daily_dd_wick", 0.0)),
+        float(oct_10.get("worst_daily_dd_wick", 0.0)),
+        float(aut_10.get("worst_daily_dd_wick", 0.0)),
     )
     worst_day_28 = max(
         float(f2_28.get("max_daily_dd_wick", 0.0)),
         float(seq_28.get("worst_daily_dd_wick", 0.0)),
         float(seq_28.get("funded_worst_daily_dd_wick", 0.0)),
+        float(oct_28.get("worst_daily_dd_wick", 0.0)),
+        float(aut_28.get("worst_daily_dd_wick", 0.0)),
     )
     worst_ov_10 = max(
         float(f2_10.get("max_overall_dd_wick", 0.0)),
         float(seq_10.get("worst_overall_dd_wick", 0.0)),
         float(seq_10.get("funded_worst_overall_dd_wick", 0.0)),
+        float(oct_10.get("worst_overall_dd_wick", 0.0)),
+        float(aut_10.get("worst_overall_dd_wick", 0.0)),
     )
     worst_ov_28 = max(
         float(f2_28.get("max_overall_dd_wick", 0.0)),
         float(seq_28.get("worst_overall_dd_wick", 0.0)),
         float(seq_28.get("funded_worst_overall_dd_wick", 0.0)),
+        float(oct_28.get("worst_overall_dd_wick", 0.0)),
+        float(aut_28.get("worst_overall_dd_wick", 0.0)),
     )
 
     max_slot_obs = max(
         float(f2_10.get("max_slot_notional_observed", 0.0)),
         float(f2_28.get("max_slot_notional_observed", 0.0)),
+    )
+    max_agg_obs = max(
+        float(f2_10.get("max_aggregate_notional_observed", 0.0)),
+        float(f2_28.get("max_aggregate_notional_observed", 0.0)),
     )
     gap35_loss_usd = round(max_slot_obs * (0.35 + 0.0039), 2)
     gap50_loss_usd = round(max_slot_obs * (0.50 + 0.0039), 2)
@@ -577,7 +603,13 @@ def evaluate_go_no_go(
             "eval_fail_official": seq_10.get("fail_official"),
             "eval_halt_internal_guard": seq_10.get("halt_internal_guard"),
             "eval_fail_inactivity_30d": seq_10.get("fail_inactivity_30d"),
+            "inactivity_30d_breach_2y": bool(f2_10.get("inactivity_30d_breach", False)),
+            "inactivity_breach_dt_2y": f2_10.get("inactivity_breach_dt"),
+            "p1_qualified_count": seq_10.get("p1_qualified_count"),
+            "p1_fail_inactivity_30d": seq_10.get("p1_fail_inactivity_30d"),
             "p2_fail_inactivity_30d": seq_10.get("p2_fail_inactivity_30d"),
+            "p2_halt_internal_guard": seq_10.get("p2_halt_internal_guard"),
+            "p2_open_end": seq_10.get("p2_open_end"),
             "funded_resolved_payout_rate_pct": seq_10.get("funded_resolved_payout_rate_pct"),
             "funded_fail_inactivity_30d": seq_10.get("funded_fail_inactivity_30d"),
             "funded_halt_internal_guard": seq_10.get("funded_halt_internal_guard"),
@@ -589,7 +621,9 @@ def evaluate_go_no_go(
             "payout_count_2y": wd_10.get("payout_count"),
             "trader_80pct_withdrawn_2y_usdt": wd_10.get("withdrawn_net_trader_80pct_usdt"),
             "oct25_worst_daily_dd_wick": oct_10.get("worst_daily_dd_wick"),
+            "oct25_worst_overall_dd_wick": oct_10.get("worst_overall_dd_wick"),
             "aut26_worst_daily_dd_wick": aut_10.get("worst_daily_dd_wick"),
+            "aut26_worst_overall_dd_wick": aut_10.get("worst_overall_dd_wick"),
         },
         "metrics_28bps": {
             "net_pnl_2y_usdt": f2_28.get("net_pnl"),
@@ -609,6 +643,7 @@ def evaluate_go_no_go(
         },
         "shock_bounds": {
             "max_slot_notional_observed_usdt": round(max_slot_obs, 2),
+            "max_aggregate_notional_observed_usdt": round(max_agg_obs, 2),
             "instant_gap_35pct_loss_usdt": gap35_loss_usd,
             "instant_gap_50pct_loss_usdt": gap50_loss_usd,
             "official_daily_limit_usdt": off_daily_usd,

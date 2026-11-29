@@ -1658,7 +1658,12 @@ class PropParityBacktesting(Backtesting):
         target_hit = round(ledger["counted_profit"], 6) >= round(
             ledger["target_profit"], 6
         ) and len(ledger["qualifying_days"]) >= int(self._prop_profile["min_trading_days"])
-        if target_hit and self.prop_milestone_pass_dt is None:
+        if (
+            target_hit
+            and self.prop_milestone_pass_dt is None
+            and not self.prop_halted
+            and not (self._stop_on_inactivity and self.prop_inactivity_breach)
+        ):
             self.prop_milestone_pass_dt = _to_utc(current_time)
 
         if (
@@ -3894,8 +3899,13 @@ def run_sequential_program_cohorts(
                     os_eval = _run_phase_memoized(profs["one_step_eval"], s_dt, max_date)
                 os_funded = None
                 os_days_to_payout = None
-                if os_eval["outcome"] == "PASS" and bt.prop_pass_dt is not None:
-                    f_start = _next_timeframe_boundary(bt.prop_pass_dt, tf_td)
+                os_pass_dt = (
+                    datetime.fromisoformat(os_eval["pass_dt"])
+                    if os_eval.get("pass_dt")
+                    else bt.prop_pass_dt
+                )
+                if os_eval["outcome"] == "PASS" and os_pass_dt is not None:
+                    f_start = _next_timeframe_boundary(os_pass_dt, tf_td)
                     if f_start < _to_utc(max_date):
                         os_funded = _run_phase_memoized(profs["one_step_funded"], f_start, max_date)
                         if os_funded["outcome"] == "PASS":
@@ -4020,16 +4030,26 @@ def run_sequential_program_cohorts(
                 ts_days_to_qualify = None
                 ts_days_to_payout = None
                 ts_outcome = ts_p1["outcome"]
-                if ts_p1["outcome"] == "PASS" and bt.prop_pass_dt is not None:
-                    p2_start = _next_timeframe_boundary(bt.prop_pass_dt, tf_td)
+                p1_pass_dt = (
+                    datetime.fromisoformat(ts_p1["pass_dt"])
+                    if ts_p1.get("pass_dt")
+                    else bt.prop_pass_dt
+                )
+                if ts_p1["outcome"] == "PASS" and p1_pass_dt is not None:
+                    p2_start = _next_timeframe_boundary(p1_pass_dt, tf_td)
                     if p2_start < _to_utc(max_date):
                         ts_p2 = _run_phase_memoized(profs["two_step_phase2"], p2_start, max_date)
                         ts_outcome = ts_p2["outcome"]
-                        if ts_p2["outcome"] == "PASS" and bt.prop_pass_dt is not None:
+                        p2_pass_dt = (
+                            datetime.fromisoformat(ts_p2["pass_dt"])
+                            if ts_p2.get("pass_dt")
+                            else bt.prop_pass_dt
+                        )
+                        if ts_p2["outcome"] == "PASS" and p2_pass_dt is not None:
                             ts_days_to_qualify = round(
                                 ts_p1["days_elapsed"] + ts_p2["days_elapsed"], 2
                             )
-                            f_start = _next_timeframe_boundary(bt.prop_pass_dt, tf_td)
+                            f_start = _next_timeframe_boundary(p2_pass_dt, tf_td)
                             if f_start < _to_utc(max_date):
                                 ts_funded = _run_phase_memoized(
                                     profs["two_step_funded"], f_start, max_date

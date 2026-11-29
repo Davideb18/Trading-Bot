@@ -160,6 +160,16 @@ def test_evaluate_go_no_go_enforces_all_10_gates_and_gap_limits():
     s2_ts = cert.evaluate_go_no_go(s2_10, s2_28, "two_step")
     assert s2_ts["gates"]["G10_survives_1coin_35pct_gap"] is True
 
+    # Autumn 2026 tail window (2026-10-17..2026-11-10) breaches must also trigger NO_GO gates
+    aut_bad_10 = _make_row("NAT_S3_AGG1150_SLOT550_OFF")
+    aut_bad_10["autumn_2026_daily_crash_sweep"]["one_step_summary"]["worst_overall_dd_wick"] = 260.0
+    aut_bad_10["autumn_2026_daily_crash_sweep"]["one_step_summary"]["halt_internal_guard"] = 1
+    card_aut = cert.evaluate_go_no_go(aut_bad_10, s3_28, "one_step")
+    assert card_aut["verdict"] == "NO_GO"
+    assert "G3_internal_guard_halts" in card_aut["failed_gates"]
+    assert "G8_overall_dd_headroom" in card_aut["failed_gates"]
+    assert card_aut["metrics_10bps"]["worst_cohort_dd_wick_usdt"] == 260.0
+
 
 def test_build_certification_report_prefers_nomeme_when_tied_on_go(tmp_path, monkeypatch):
     monkeypatch.setattr(cert, "OUT", tmp_path)
