@@ -404,6 +404,11 @@ class HyroRulesAndCommissioningTests(unittest.TestCase):
         strat = StrategyResolver.load_strategy(cfg)
         self.assertEqual(strat.get_strategy_name(), "NostalgiaForInfinityX8_Prop")
         self.assertEqual(cfg["max_open_trades"], 3)
+        self.assertEqual(cfg["stake_amount"], "unlimited")
+        self.assertEqual(cfg["tradable_balance_ratio"], 0.23)
+        self.assertTrue(cfg["amend_last_stake_amount"])
+        self.assertEqual(cfg["prop_risk_budget"]["max_slot_notional_usdt"], 550.0)
+        self.assertEqual(cfg["prop_risk_budget"]["max_aggregate_notional_usdt"], 1150.0)
         self.assertEqual(cfg["order_time_in_force"], {"entry": "GTC", "exit": "GTC"})
 
 
@@ -591,7 +596,9 @@ class BlindAuditRegressionTests(unittest.TestCase):
         sup_env = sup["environment"]
         self.assertEqual(sup_env.get("PROP_TELEGRAM_BOT_TOKEN"), "${PROP_TELEGRAM_BOT_TOKEN:-}")
         self.assertEqual(sup_env.get("PROP_TELEGRAM_CHAT_ID"), "${PROP_TELEGRAM_CHAT_ID:-}")
-        self.assertEqual(sup_env.get("PROP_INACTIVITY_KEEPALIVE"), "${PROP_INACTIVITY_KEEPALIVE:-true}")
+        self.assertEqual(sup_env.get("PROP_MACRO_GUARD_MODE"), "${PROP_MACRO_GUARD_MODE:-off}")
+        self.assertEqual(sup_env.get("PROP_LLM_SENTINEL_ENABLED"), "${PROP_LLM_SENTINEL_ENABLED:-false}")
+        self.assertEqual(sup_env.get("PROP_INACTIVITY_KEEPALIVE"), "${PROP_INACTIVITY_KEEPALIVE:-false}")
 
         proc = subprocess.run(
             [sys.executable, "-c", "import runpy, sys; sys.argv=['scripts/prop_secure_start.py']; runpy.run_path('scripts/prop_secure_start.py', run_name='__main__')"],
