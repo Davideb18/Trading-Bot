@@ -210,8 +210,8 @@ def build_program_profiles(
     *,
     one_step_daily_guard: float = 0.036,
     one_step_max_guard: float = 0.065,
-    two_step_daily_guard: float = 0.043,
-    two_step_max_guard: float = 0.080,
+    two_step_daily_guard: float = 0.044,
+    two_step_max_guard: float = 0.082,
 ) -> dict[str, dict]:
     """Return validated One-Step, Two-Step (Phase 1 & 2) and Funded profiles."""
     base = {

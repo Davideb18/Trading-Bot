@@ -120,7 +120,16 @@ class Bybit(Exchange):
             if len({o["orderId"] for o in candidates}) != 1:
                 raise ValueError("Client ID identifies multiple orders")
             # Refuse inconsistent reads; the next cycle can obtain stable evidence.
+            from freqtrade.constants import CANCELED_EXCHANGE_STATES
+
             parsed = [parse(o) for o in candidates]
+            # Bybit V5 emits leavesQty="" on /v5/order/realtime (CCXT -> remaining=amount-filled)
+            # and leavesQty="0" on /v5/order/history (CCXT -> remaining=0.0) for canceled/rejected
+            # orders. Normalize terminal canceled remaining while keeping strict checks on all
+            # other fields (id, status, amount, filled, side, symbol) and on open/closed orders.
+            for o in parsed:
+                if o.get("status") in CANCELED_EXCHANGE_STATES and o.get("filled") is not None:
+                    o["remaining"] = 0.0
             fields = ("id", "status", "amount", "filled", "remaining", "side", "symbol")
             if any(any(o[k] != parsed[0][k] for k in fields) for o in parsed):
                 raise ValueError("Realtime/history disagree")

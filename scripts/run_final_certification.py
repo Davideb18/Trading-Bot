@@ -712,9 +712,18 @@ def build_certification_report(
     best_os = ranked_os[0] if ranked_os else None
     best_ts = ranked_ts[0] if ranked_ts else None
 
+    actual_cohorts = None
+    for by_slip in pairs_map.values():
+        if 10 in by_slip:
+            pc = by_slip[10].get("program_comparison") or {}
+            os_sum = pc.get("one_step_summary") or {}
+            if os_sum.get("total_cohorts"):
+                actual_cohorts = int(os_sum["total_cohorts"])
+                break
+    cohorts_label = actual_cohorts if actual_cohorts is not None else 700
     lines = [
         "==========================================================================================================",
-        "  REPORT CERTIFICAZIONE FINALE NFIX8-PROP (701 COORTI GIORNALIERE, WICK 1M, 10BPS + STRESS 28BPS)         ",
+        f"  REPORT CERTIFICAZIONE FINALE NFIX8-PROP ({cohorts_label} COORTI GIORNALIERE, WICK 1M, 10BPS + STRESS 28BPS)         ",
         "==========================================================================================================",
         f"Generato UTC : {datetime.now(timezone.utc).isoformat()}",
         f"Passo coorti : ogni {step_days} giorno/i (rolling start giornaliero su 2 anni 2024-11-15 -> 2026-11-15)",

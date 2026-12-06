@@ -409,7 +409,110 @@ class HyroRulesAndCommissioningTests(unittest.TestCase):
         self.assertTrue(cfg["amend_last_stake_amount"])
         self.assertEqual(cfg["prop_risk_budget"]["max_slot_notional_usdt"], 550.0)
         self.assertEqual(cfg["prop_risk_budget"]["max_aggregate_notional_usdt"], 1150.0)
+        self.assertEqual(cfg["prop_guard"]["official_max_loss_percent"], 0.08)
+        self.assertEqual(cfg["prop_guard"]["max_loss_percent"], 0.065)
         self.assertEqual(cfg["order_time_in_force"], {"entry": "GTC", "exit": "GTC"})
+        # 1:1 parity with certified base_nomeme schedule (6 regexes; TradFi/Forex handled post-Top40 by PropInstrumentFilter)
+        self.assertEqual(len(cfg["exchange"]["pair_blacklist"]), 6)
+        self.assertFalse(any("PAXG" in p or "EURUSD" in p for p in cfg["exchange"]["pair_blacklist"]))
+        vol_cfg = next(p for p in cfg["pairlists"] if p["method"] == "VolumePairList")
+        self.assertEqual(vol_cfg["refresh_period"], 3600)
+
+    def test_funded_profile_never_triggers_daily_consistency_pause(self):
+        now = datetime.now(UTC)
+        today = now.strftime("%Y-%m-%d")
+
+        rm = RiskManager.__new__(RiskManager)
+        rm._shutdown = SimpleNamespace(is_set=Mock(side_effect=[False, True]), wait=Mock())
+        rm.state = {"nuclear_triggered": False, "last_equity": 5230.0}
+        rm.initial_balance = 5000.0
+        rm.profile = {
+            "profile_id": "hyro_one_step_funded",
+            "phase_id": "funded",
+            "profit_target_percent": 0.05,
+            "daily_profit_cap_percent": 1.0,
+            "min_trading_days": 1,
+            "phase_start_utc": None,
+        }
+        rm.request_data_fault = Mock()
+        rm.request_rules_pause = Mock()
+        rm.rules_api = SimpleNamespace(
+            get_open_trades=Mock(return_value=[]),
+            get_trades=Mock(return_value=[
+                {"close_date": f"{today}T08:00:00+00:00", "profit_abs": 230.0, "cost": 383.0, "profit_ratio": 0.60},
+            ]),
+        )
+        rm._hyrotrader_rules_loop()
+        rm.request_data_fault.assert_not_called()
+        # $230 < $250 target on Funded (cap_share=1.0) must NOT trigger a 40% consistency pause
+        self.assertEqual(rm.request_rules_pause.call_args_list[-1].args[0], False)
+        self.assertAlmostEqual(rm._hyro_last_counted_profit, 230.0, places=6)
+
+    def test_bybit_journal_snapshot_normalizes_canceled_leaves_qty_between_realtime_and_history(self):
+        from freqtrade.exchange.bybit import Bybit
+
+        now_ms = int(time.time() * 1000)
+        cid = "ftj712cee434c6a4399ac02f6ce9420dda2"
+        market = {
+            "id": "ALGOUSDT", "symbol": "ALGO/USDT:USDT", "contractSize": 1.0,
+            "swap": True, "linear": True, "settle": "USDT", "active": True,
+        }
+        rt_raw = {
+            "symbol": "ALGOUSDT", "orderId": "09671c18-b672-4a5f-b73c-e91742b91783",
+            "orderLinkId": cid, "side": "Buy", "orderType": "Limit", "orderStatus": "Cancelled",
+            "qty": "3824.9", "cumExecQty": "0", "leavesQty": "", "price": "0.10022",
+            "reduceOnly": False, "positionIdx": 0,
+        }
+        hi_raw = {**rt_raw, "leavesQty": "0"}
+
+        ex = Bybit.__new__(Bybit)
+        ex._exchange_ws = None
+        ex._api_async = None
+        ex._api = Mock()
+        ex._api.markets = {"ALGO/USDT:USDT": market}
+        ex._api.market = lambda pair: market
+        ex._contracts_to_amount = lambda pair, contracts: contracts
+        ex.amount_to_contract_precision = lambda pair, amount: round(amount, 1)
+        ex._order_contracts_to_amount = lambda order: order
+        ex._journal_market = lambda raw: market
+
+        def fake_parse_order(raw, m):
+            qty = float(raw["qty"])
+            filled = float(raw["cumExecQty"])
+            remaining = float(raw["leavesQty"]) if raw["leavesQty"] != "" else (qty - filled)
+            return {
+                "id": raw["orderId"], "clientOrderId": raw["orderLinkId"],
+                "symbol": m["symbol"], "side": "buy", "status": "canceled",
+                "amount": qty, "filled": filled, "remaining": remaining,
+                "price": float(raw["price"]), "reduceOnly": False, "info": raw,
+            }
+
+        ex._api.parse_order.side_effect = fake_parse_order
+        ex._api.privateGetV5OrderRealtime.side_effect = lambda p: {
+            "retCode": 0, "time": now_ms,
+            "result": {"category": "linear", "list": [rt_raw] if p.get("orderLinkId") == cid else [], "nextPageCursor": ""},
+        }
+        ex._api.privateGetV5OrderHistory.side_effect = lambda p: {
+            "retCode": 0, "time": now_ms,
+            "result": {"category": "linear", "list": [hi_raw], "nextPageCursor": ""},
+        }
+        ex._api.privateGetV5PositionList.return_value = {"retCode": 0, "time": now_ms, "result": {"category": "linear", "list": [], "nextPageCursor": ""}}
+        ex._api.privateGetV5ExecutionList.return_value = {"retCode": 0, "time": now_ms, "result": {"category": "linear", "list": [], "nextPageCursor": ""}}
+
+        intents = [{
+            "client_id": cid,
+            "request": json.dumps({
+                "pair": "ALGO/USDT:USDT", "ordertype": "limit", "side": "buy",
+                "amount": 3824.9185126, "rate": 0.10022, "reduceOnly": False,
+                "time_in_force": "GTC", "leverage": 1.0, "initial_order": True,
+            }),
+        }]
+        snap = ex.fetch_journal_snapshot(intents)
+        self.assertTrue(snap["complete"])
+        self.assertEqual(snap["orders"][cid]["status"], "canceled")
+        self.assertEqual(snap["orders"][cid]["filled"], 0.0)
+        self.assertEqual(snap["orders"][cid]["remaining"], 0.0)
+        self.assertEqual(snap["fills"][cid], 0.0)
 
 
 class BlindAuditRegressionTests(unittest.TestCase):
@@ -594,6 +697,8 @@ class BlindAuditRegressionTests(unittest.TestCase):
         self.assertEqual(core["depends_on"], {"freqtrade_prop_risk_manager": {"condition": "service_healthy"}})
         self.assertNotIn("depends_on", sup)
         sup_env = sup["environment"]
+        core_env = core["environment"]
+        self.assertEqual(core_env.get("FREQTRADE__COINGECKO__API_KEY"), "${COINGECKO_API_KEY:-}")
         self.assertEqual(sup_env.get("PROP_TELEGRAM_BOT_TOKEN"), "${PROP_TELEGRAM_BOT_TOKEN:-}")
         self.assertEqual(sup_env.get("PROP_TELEGRAM_CHAT_ID"), "${PROP_TELEGRAM_CHAT_ID:-}")
         self.assertEqual(sup_env.get("PROP_MACRO_GUARD_MODE"), "${PROP_MACRO_GUARD_MODE:-off}")

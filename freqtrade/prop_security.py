@@ -75,7 +75,9 @@ def _validate_common(config, exchange, env):
         raise DeploymentRejected('Non-root deployment user required')
     api = config.get('api_server', {})
     values = [exchange.get('key'), exchange.get('secret'), api.get('password'),
-              api.get('jwt_secret_key'), api.get('ws_token'), env.get('GEMINI_API_KEY')]
+              api.get('jwt_secret_key'), api.get('ws_token'), env.get('GEMINI_API_KEY'),
+              env.get('COINGECKO_API_KEY'), env.get('FREQTRADE__COINGECKO__API_KEY'),
+              env.get('PROP_TELEGRAM_BOT_TOKEN')]
     redact_logs(values)
     try:
         profile = profile_from_config(config)

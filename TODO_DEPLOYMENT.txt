@@ -2,61 +2,91 @@
                     TODO LIST — DEPLOYMENT PROP BOT HYROTRADER
 ================================================================================
 Progetto: HyroTrader One-Step ($5.000 USDT) — Branch: bot/prop-one-step
+Configurazione Certificata: base_nomeme | NAT_S3_AGG1150_SLOT550_OFF (Gate 10/10)
 Server Target: AWS EC2 (51.21.243.61)
-Stato: CODICE VERIFICATO E CORRETTO (221/221 Test OK — Pronto per configurazione)
+Stato: CODICE & CONFIG ALLINEATI 1:1 AL REPORT DI CERTIFICAZIONE FINALE
 ================================================================================
 
-[ ] 1. CONFIGURAZIONE ACCOUNT PERSONALE (File: user_data/config_prop_nfix8.json)
+[ ] 1. VERIFICA CONTRATTO HYROTRADER E CREDENZIALI BYBIT DEMO API
     ----------------------------------------------------------------------------
-    Nel file config_prop_nfix8.json (sezione "prop_guard"):
-    - [ ] account_id: sostituire null con il tuo UID numerico Bybit (es. "123456789")
-    - [ ] challenge_id: sostituire null con l'ID della tua challenge HyroTrader
-    - [ ] challenge_start_utc: inserire la data/ora di inizio (es. "2026-11-09T00:00:00+00:00")
-    - [ ] phase_start_utc: inserire la data/ora di inizio fase (es. "2026-11-09T00:00:00+00:00")
-    - [ ] (Opzionale) Se usi il Keep-Alive automatico di 24 giorni: impostare "force_entry_enable": true
+    - [ ] Confermare sul contratto della challenge One-Step acquistata che:
+          * Profit Target = +10% (+$500), Min Qualifying Days = 3, Consistency = 40% ($200/g)
+          * Daily Loss Ufficiale = 4% ($200 statico da 00:00 UTC)
+          * Max Overall Loss Ufficiale = 8% ($400 statico).
+          (ATTENZIONE: se il contratto usasse 6% = $300, aggiornare in config_prop_nfix8.json
+           official_max_loss_percent=0.06 e abbassare max_loss_percent a 0.050 prima di firmare!)
+    - [ ] Recuperare UID numerico Bybit (account_id), ID Challenge (challenge_id) e
+          chiavi Bybit Demo API (HyroTrader opera su Bybit Demo API sia in Evaluation
+          sia in Funded -> usare SEMPRE `--environment demo` con chiavi Demo API).
 
-[ ] 2. FILE SEGRETI E AMBIENTE (File: .env sul server AWS)
+[ ] 2. FILE SEGRETI E AMBIENTE SU AWS (File: .env nella root del repo su EC2)
     ----------------------------------------------------------------------------
-    Creare il file .env sul server con permessi ristretti (chmod 600 .env)
-    includendo tutte le variabili obbligatorie per Docker Compose:
-    - [ ] PROP_BYBIT_API_KEY: Chiave API del Subaccount Bybit (Linear USDT)
-    - [ ] PROP_BYBIT_API_SECRET: Segreto API Bybit
-    - [ ] FREQTRADE_USERNAME: Username per accesso bot
-    - [ ] FREQTRADE_PASSWORD: Password sicura (almeno 24 caratteri casuali)
-    - [ ] FREQTRADE_JWT_TOKEN: Token casuale esadecimale a 64 caratteri (SHA256)
-    - [ ] FREQTRADE_WS_TOKEN: Token casuale esadecimale a 64 caratteri (SHA256)
-    - [ ] PROP_UID: ID utente Linux su AWS (eseguire 'id -u' su server, es. 1000)
-    - [ ] PROP_GID: ID gruppo Linux su AWS (eseguire 'id -g' su server, es. 1000)
-    - [ ] PROP_DATA_DIR: Percorso assoluto user_data su host (es. /home/ubuntu/FreqtradeBot/user_data)
+    Copiare il template aggiornato e proteggere i permessi:
+      cp .env.prop.example .env && chmod 600 .env
+    Compilare tutte le variabili obbligatorie (MAI committare .env):
+    - [ ] PROP_UID / PROP_GID: ID utente/gruppo Linux su AWS (`id -u` / `id -g`, es. 1000)
+    - [ ] PROP_DATA_DIR: directory dedicata privata (chmod 700, es. /home/ubuntu/freqtrade_prop_hyro)
+    - [ ] PROP_BYBIT_API_KEY (>= 16 char) e PROP_BYBIT_API_SECRET (>= 24 char)
+    - [ ] FREQTRADE_USERNAME (es. propbot)
+    - [ ] FREQTRADE_PASSWORD / FREQTRADE_JWT_TOKEN / FREQTRADE_WS_TOKEN
+          (generare con `openssl rand -hex 32` — tutti distinti, >= 24 char)
     - [ ] PROP_EMERGENCY_AUTHORITY="dedicated-account-single-host"
-    - [ ] PROP_PRIVATE_DOCKER_NETWORK="dedicated-bridge"
-    - [ ] FREQTRADE_API_URL="http://freqtrade_prop:8088/api/v1"
-    - [ ] PROP_INACTIVITY_KEEPALIVE="true" (opzionale: attiva micro-trade automatico a 24gg di inattività)
+    - [ ] PROP_TELEGRAM_BOT_TOKEN e PROP_TELEGRAM_CHAT_ID (FORTEMENTE RACCOMANDATO:
+          invia alert automatici al giorno 22 e 24 senza trade prima del limite 30g!)
+    - [ ] COINGECKO_API_KEY (opzionale, consigliata chiave Demo gratuita CoinGecko per
+          azzerare il rischio rate-limit HTTP 429 su MarketCapPairList)
+    - [ ] Mantenere i parametri certificati bloccati:
+          PROP_MACRO_GUARD_MODE=off
+          PROP_LLM_SENTINEL_ENABLED=false
+          PROP_INACTIVITY_KEEPALIVE=false
 
-[x] 3. RISOLUZIONE AUDIT CODEX MARCO MIGLIORINI (F01–F09 COMPLETATI — 221/221 TEST OK)
+[ ] 3. PREPARAZIONE CARTELLA PRIVATA E SIGILLO CONFIGURAZIONE SU AWS
     ----------------------------------------------------------------------------
-    - [x] F01 (Baseline UTC & Rollover): Rollover automatico a mezzanotte UTC con bracket conservativo max(E_pre, E_post) + certificazione automatica su conto Bybit flat con 0 esecuzioni intraday in commissioning.
-    - [x] F02 (Modello P0.6 Validato v2): Modello a 5 componenti (commissioni taker 12 bps, funding 10 bps, slippage 28 bps, gap latenza 250 bps, buffer 30 USDT, cap slot 250 USDT e aggregato 1000 USDT).
-    - [x] F03 (Allineamento db_url Journal): Unificato db_url a sqlite:////freqtrade/user_data/trades_prop.sqlite tra config, Docker Compose, commissioning e core.
-    - [x] F04 (Preflight & Liquidazione Emergenza su Stato Corrotto): Persistenza atomica dell'halt di emergenza e backup .corrupt.json per garantire che EmergencySupervisor liquidi anche con stato iniziale corrotto.
-    - [x] F05 (Valutazione Mark Price): Rimosso ogni fallback a avgPrice o req_rate per le posizioni aperte.
-    - [x] F06 (Protezione RPC Delete & Cancel): Bloccati /delete e /cancel_open_order su trade aperti o non riconciliati sotto profilo prop.
-    - [x] F07 (Keep-Alive Sicuro): Corretto argomento keyword json= su /forceenter e verifica rigorosa del trade_id prima di /forceexit.
-    - [x] F08 (Contabilità HyroTrader): Paginazione completa fail-closed e filtro rigoroso per phase_start_utc.
-    - [x] F09 (Allineamento Build & Docs): Dipendenze pinnate in Dockerfile.riskmanager-prop e documentazione aggiornata.
-
-[ ] 4. COMMISSIONING INIZIALE SUL SERVER (Una Tantum su Volume Pulito)
-    ----------------------------------------------------------------------------
-    - [ ] Clonare/allineare branch: git checkout bot/prop-one-step && git pull
-    - [ ] Impostare permessi cartella: chmod 700 user_data && chmod 600 user_data/config_prop_nfix8.json
-    - [ ] Eseguire la procedura di primo avvio per creare i file di stato iniziali:
+    - [ ] Allineare il repo su EC2:
+          git checkout bot/prop-one-step && git pull
+    - [ ] Creare la directory dedicata e copiare la configurazione certificata:
+          mkdir -p "$PROP_DATA_DIR/logs" "$PROP_DATA_DIR/forensic"
+          cp user_data/config_prop_nfix8.json "$PROP_DATA_DIR/config_prop_nfix8.json"
+          chmod 700 "$PROP_DATA_DIR" "$PROP_DATA_DIR/logs" "$PROP_DATA_DIR/forensic"
+          chmod 600 "$PROP_DATA_DIR/config_prop_nfix8.json"
+    - [ ] Firmare e legare la configurazione all'account (usare `--environment demo`
+          per le chiavi Bybit Demo API di HyroTrader; `--environment live` solo per Mainnet):
+          set -a && source .env && set +a
+          python3 scripts/prop_approve_config.py \
+            --config "$PROP_DATA_DIR/config_prop_nfix8.json" \
+            --account-id "<BYBIT_UID>" \
+            --challenge-id "<HYRO_CHALLENGE_ID>" \
+            --environment demo \
+            --reference "hyro-1step-5k-launch" \
+            --initial-flat-equity 5000.0
+          (In alternativa a --initial-flat-equity, se il conto ha gia' storico, usare --from-bybit.)
+    - [ ] Eseguire il commissioning una tantum su directory pulita:
           python3 scripts/prop_secure_start.py commission
-    - [ ] Verificare che in user_data siano stati creati risk_manager_prop_baseline.json,
-          risk_manager_prop_state.json e order_journal/orders.sqlite con permessi 0600
+    - [ ] Verificare creazione file con permessi 0600 in $PROP_DATA_DIR:
+          risk_manager_prop_baseline.json, risk_manager_prop_state.json, order_journal/orders.sqlite
 
-[ ] 5. AVVIO CONTAINER E TEST CONNETTIVITA' LIVE
+[ ] 4. AVVIO STACK DOCKER E VERIFICHE POST-AVVIO SU AWS
     ----------------------------------------------------------------------------
-    - [ ] Avviare con: docker compose -f docker-compose.prop.yml up -d --build
-    - [ ] Controllare i log di avvio: docker compose -f docker-compose.prop.yml logs -f --tail=100
-    - [ ] Verificare con: cat user_data/risk_manager_prop_state.json | jq .
+    - [ ] Avviare con:
+          docker compose -f docker-compose.prop.yml up -d --build
+    - [ ] Controllare lo stato healthy di entrambi i container:
+          docker compose -f docker-compose.prop.yml ps
+    - [ ] Controllare i log di avvio (confermare whitelist Top-40 base_nomeme, 3 slot,
+          stake unlimited 23% = $1.150, cap slot $550, Macro-Guard OFF, LLM OFF):
+          docker compose -f docker-compose.prop.yml logs -f --tail=100
+    - [ ] Verificare stato supervisor:
+          cat "$PROP_DATA_DIR/risk_manager_prop_state.json" | jq .
+
+[x] 5. RIEPILOGO VERIFICHE E ALLINEAMENTI COMPLETATI (1:1 CON REPORT CERTIFICAZIONE)
+    ----------------------------------------------------------------------------
+    - [x] Sizing certificato NAT_S3_AGG1150_SLOT550_OFF: 3 slot, stake_amount="unlimited",
+          tradable_balance_ratio=0.23 ($1.150), amend_last_stake_amount=true, cap slot $550.
+    - [x] Whitelist/Blacklist pareggiata 1:1 a base_nomeme: rimosse le 2 regex extra
+          TradFi/PAXG (PropInstrumentFilter filtra gia' al 100% TradFi/Forex/Stock/Innovation),
+          refresh_period allineato a 3600s (1h) su VolumePairList/VolatilityFilter/RangeStability.
+    - [x] Strategia NostalgiaForInfinityX8_Prop.py verificata AST-identica all'upstream.
+    - [x] Fix supervisor fase Funded (daily_profit_cap_percent=1.0 non attiva piu' pause
+          errate di consistency al 40%) e alert Telegram inattivita' giorno 22/24 potenziati.
+    - [x] Supporto opzionale COINGECKO_API_KEY cablato in docker-compose.prop.yml con
+          redazione automatica nei log (freqtrade/prop_security.py).
 ================================================================================

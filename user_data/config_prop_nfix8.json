@@ -90,9 +90,7 @@
             ".*(UP|DOWN|3L|3S)/.*",
             "(1000.*|SHIB1000|PEPE|PEPECOIN|BONK|WIF|FLOKI|FARTCOIN|POPCAT|BOME|MOG|SPX|GIGA|PNUT|MEME|MEMEFI|BRETT|NEIRO|NEIROETH|MOODENG|GOAT|ACT|CHILLGUY|FWOG|MICHI|PONKE|MYRO|SLERF|MEW|TURBO|BABYDOGE|DOGS|CATI|HMSTR|NOT|BAN|BANANAS31|MUBARAK|BROCCOLI.*|TST|TSTBSC|PUMPFUN|PIPPIN|PENGU|ANIME|DOOD)/.*",
             "(TRUMP|MELANIA|MAGA|MAGAETH|TREMP|BODEN|STRUMP|TOOKER|TMANIA|BOBBY|BABYTRUMP|PTTRUMP|DTI|TRUMPIE|MAGAPEPE|PEPEMAGA|WLFI|DOGEGOV|JAILSTOOL|YZY|GME)/.*",
-            "(ACM|AFA|ALA|ALL|ALPINE|APL|ASR|ATM|BAR|CAI|CITY|FOR|GAL|GOZ|IBFK|JUV|LEG|LOCK-1|NAVI|NOV|PFL|PSG|ROUSH|STV|TH|TRA|UCH|UFC|YBO)/.*",
-            "(EURUSD|GBPUSD|USDBRL|USDJPY)/.*",
-            "(CL|BZ|NATGAS|XPT|XAU|XAG|PAXG|XAUT|GOLD|SILVER|WTI|BRENT)/.*"
+            "(ACM|AFA|ALA|ALL|ALPINE|APL|ASR|ATM|BAR|CAI|CITY|FOR|GAL|GOZ|IBFK|JUV|LEG|LOCK-1|NAVI|NOV|PFL|PSG|ROUSH|STV|TH|TRA|UCH|UFC|YBO)/.*"
         ]
     },
     "pairlists": [
@@ -101,7 +99,7 @@
             "number_assets": 40,
             "sort_key": "quoteVolume",
             "min_value": 20000000,
-            "refresh_period": 1800
+            "refresh_period": 3600
         },
         {
             "method": "PropInstrumentFilter"
@@ -128,14 +126,14 @@
             "lookback_days": 10,
             "min_volatility": 0.0,
             "max_volatility": 0.5,
-            "refresh_period": 1800
+            "refresh_period": 3600
         },
         {
             "method": "RangeStabilityFilter",
             "lookback_days": 10,
             "min_rate_of_change": 0.0,
             "max_rate_of_change": 0.85,
-            "refresh_period": 1800
+            "refresh_period": 3600
         },
         {
             "method": "SpreadFilter",

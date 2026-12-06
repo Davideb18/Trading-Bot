@@ -1212,7 +1212,8 @@ class RiskManager(RiskGuard):
                     if notifier:
                         notifier(
                             "inactivity_critical",
-                            f"HyroTrader inactivity: {inactivity_days}d/30d. Review strategy activity.",
+                            f"🚨 HYROTRADER INACTIVITY CRITICAL: {inactivity_days}d/30d without trades "
+                            "(forfeiture at 30d). Review strategy or execute a small genuine trade before day 30.",
                             min_interval_sec=43200.0,
                         )
                 elif inactivity_days >= 20:
@@ -1220,7 +1221,7 @@ class RiskManager(RiskGuard):
                     if notifier and inactivity_days >= 22:
                         notifier(
                             "inactivity_warn",
-                            f"⚠️ HyroTrader Inactivity Warning: {inactivity_days}d/30d without trades.",
+                            f"⚠️ HyroTrader Inactivity Warning: {inactivity_days}d/30d without trades (forfeiture at 30d).",
                             min_interval_sec=43200.0,
                         )
 
@@ -1370,13 +1371,18 @@ class RiskManager(RiskGuard):
                     pass
 
                 target_profit = self.initial_balance * self.profile["profit_target_percent"]
-                daily_cap = target_profit * self.profile["daily_profit_cap_percent"]
+                cap_share = float(self.profile["daily_profit_cap_percent"])
+                daily_cap = target_profit * cap_share
                 self._hyro_last_day_profits = dict(day_profits)
-                counted_profit = sum(min(d_pnl, daily_cap) if d_pnl > 0 else d_pnl for d_pnl in day_profits.values())
+                if cap_share >= 1.0:
+                    counted_profit = sum(day_profits.values())
+                    daily_pause_threshold = float("inf")
+                else:
+                    counted_profit = sum(min(d_pnl, daily_cap) if d_pnl > 0 else d_pnl for d_pnl in day_profits.values())
+                    daily_pause_threshold = min(daily_cap * 0.875, daily_cap - 25.0) if daily_cap > 30.0 else daily_cap * 0.85
                 self._hyro_last_counted_profit = counted_profit
 
                 today_profit = day_profits.get(today_str, 0.0)
-                daily_pause_threshold = min(daily_cap * 0.875, daily_cap - 25.0) if daily_cap > 30.0 else daily_cap * 0.85
 
                 # Check DD proximity & nuclear/fault notifications safely from live state
                 state = getattr(self, "state", {})
@@ -1429,7 +1435,7 @@ class RiskManager(RiskGuard):
                 else:
                     if req_pause is not None:
                         req_pause(False)
-                    if today_profit >= (daily_cap * 0.75):
+                    if cap_share < 1.0 and today_profit >= (daily_cap * 0.75):
                         logger.warning(
                             "⚠️ 40%% Daily Cap Notice: Today's profit is $%.2f (cap is $%.2f).",
                             today_profit, daily_cap,
