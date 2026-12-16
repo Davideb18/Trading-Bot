@@ -1228,7 +1228,6 @@ class RiskManager(RiskGuard):
                 # 2. Qualifying Trading Days & 40% Daily Profit Cap (per exit execution day; fees normalized per exit notional)
                 day_profits: dict[str, float] = {}
                 qualifying_days = set()
-                min_qualifying_stake = self.initial_balance * 0.05  # $250 on $5,000
                 epoch_min = datetime.min.replace(tzinfo=timezone.utc)
 
                 for t_idx, tr in enumerate(all_trades):
@@ -1340,14 +1339,6 @@ class RiskManager(RiskGuard):
 
                     pnl = float(tr.get("profit_abs", 0.0) or 0.0)
                     day_profits[tr_day] = day_profits.get(tr_day, 0.0) + pnl
-
-                    cost = float(
-                        tr.get("cost")
-                        or tr.get("max_stake_amount")
-                        or tr.get("open_trade_value")
-                        or tr.get("stake_amount")
-                        or 0.0
-                    )
                     # Missing fills cannot prove pre-fee PnL or aggregate traded notional.
 
                 try:

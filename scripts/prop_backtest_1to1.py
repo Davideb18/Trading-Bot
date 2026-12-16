@@ -536,7 +536,6 @@ def compute_hyrotrader_ledger(
     phase_start: datetime | None,
 ) -> dict[str, Any]:
     """Exact port of `_hyrotrader_rules_loop` (`scripts/llm_risk_manager_prop.py`)."""
-    min_qualifying_stake = initial_balance * 0.05  # $250 on $5,000
     day_profits: dict[str, float] = {}
     qualifying_days: set[str] = set()
     activity_dts: list[datetime] = []
@@ -648,7 +647,6 @@ def compute_hyrotrader_ledger(
             tr_day = close_dt.strftime("%Y-%m-%d")
             pnl = float(tr["profit_abs"] or 0.0)
             day_profits[tr_day] = day_profits.get(tr_day, 0.0) + pnl
-            cost = float(tr["cost"] or tr["max_stake_amount"] or tr["stake_amount"] or 0.0)
             # Missing fills cannot prove pre-fee PnL or aggregate traded notional.
 
     target_profit = initial_balance * profit_target_percent

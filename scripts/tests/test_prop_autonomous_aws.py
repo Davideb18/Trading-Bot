@@ -703,7 +703,7 @@ class BlindAuditRegressionTests(unittest.TestCase):
         self.assertEqual(sup_env.get("PROP_TELEGRAM_CHAT_ID"), "${PROP_TELEGRAM_CHAT_ID:-}")
         self.assertEqual(sup_env.get("PROP_MACRO_GUARD_MODE"), "${PROP_MACRO_GUARD_MODE:-off}")
         self.assertEqual(sup_env.get("PROP_LLM_SENTINEL_ENABLED"), "${PROP_LLM_SENTINEL_ENABLED:-false}")
-        self.assertEqual(sup_env.get("PROP_INACTIVITY_KEEPALIVE"), "${PROP_INACTIVITY_KEEPALIVE:-false}")
+        self.assertNotIn("PROP_INACTIVITY_KEEPALIVE", sup_env)
 
         proc = subprocess.run(
             [sys.executable, "-c", "import runpy, sys; sys.argv=['scripts/prop_secure_start.py']; runpy.run_path('scripts/prop_secure_start.py', run_name='__main__')"],

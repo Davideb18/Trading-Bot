@@ -38,7 +38,6 @@ Stato: CODICE & CONFIG ALLINEATI 1:1 AL REPORT DI CERTIFICAZIONE FINALE
     - [ ] Mantenere i parametri certificati bloccati:
           PROP_MACRO_GUARD_MODE=off
           PROP_LLM_SENTINEL_ENABLED=false
-          PROP_INACTIVITY_KEEPALIVE=false
 
 [ ] 3. PREPARAZIONE CARTELLA PRIVATA E SIGILLO CONFIGURAZIONE SU AWS
     ----------------------------------------------------------------------------
