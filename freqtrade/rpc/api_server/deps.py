@@ -26,17 +26,21 @@ async def get_rpc() -> AsyncIterator[RPC] | None:
     if _rpc:
         request_id = str(uuid4())
         ctx_token = _request_id_ctx_var.set(request_id)
-        Trade.rollback()
-        if hasattr(_CustomData, "session"):
-            _CustomData.session.rollback()
         try:
-            yield _rpc
+            try:
+                try:
+                    Trade.rollback()
+                    if hasattr(_CustomData, "session"):
+                        _CustomData.session.rollback()
+                    yield _rpc
+                finally:
+                    if hasattr(Trade, "session"):
+                        Trade.session.remove()
+            finally:
+                if hasattr(_CustomData, "session"):
+                    _CustomData.session.remove()
         finally:
-            Trade.session.remove()
-            if hasattr(_CustomData, "session"):
-                _CustomData.session.remove()
             _request_id_ctx_var.reset(ctx_token)
-
     else:
         raise RPCException("Bot is not in the correct state")
 

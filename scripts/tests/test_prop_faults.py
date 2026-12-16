@@ -663,6 +663,48 @@ class FaultTests(unittest.TestCase):
         )
         self.assertEqual(before_ack_audits, 1)
 
+    def test_concurrent_publish_fault_event_deduplicates_atomically(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from freqtrade.prop_controls import publish_fault_event
+
+        for trial in range(5):
+            reason = f"same_fault_{trial}"
+            barrier = threading.Barrier(16)
+
+            def _worker(_r=reason, _b=barrier):
+                _b.wait()
+                return publish_fault_event(self.tmp.name, self.profile, _r)
+
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                results = list(pool.map(lambda _: _worker(), range(16)))
+            self.assertEqual(results, [True] * 16)
+            count = self.journal.db.execute(
+                "SELECT COUNT(*) FROM fault_events WHERE acknowledged=0 AND reason=?",
+                (reason,),
+            ).fetchone()[0]
+            self.assertEqual(count, 1)
+
+        # During a pending ack covering the existing event, 16 concurrent callers insert exactly 1 new event.
+        ack_reason = "same_fault_0"
+        self.guard._check_drawdown(self.now)
+        self.api.get_prop_control.side_effect = lambda: control_status(self.bot, Trade, Order)
+        request_control(self.bot, Trade, Order, "acknowledge", "Verified account")
+        barrier = threading.Barrier(16)
+
+        def _ack_worker():
+            barrier.wait()
+            return publish_fault_event(self.tmp.name, self.profile, ack_reason)
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            ack_results = list(pool.map(lambda _: _ack_worker(), range(16)))
+        self.assertEqual(ack_results, [True] * 16)
+        ack_count = self.journal.db.execute(
+            "SELECT COUNT(*) FROM fault_events WHERE acknowledged=0 AND reason=?",
+            (ack_reason,),
+        ).fetchone()[0]
+        self.assertEqual(ack_count, 2)
+
     def test_sustained_outage_reason_is_stable_across_cycles(self):
         self.guard.transient_grace_cycles = 1
         self.guard.max_transient_outage_cycles = 1

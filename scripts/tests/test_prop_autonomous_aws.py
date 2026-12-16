@@ -1914,6 +1914,83 @@ class ProductionRuntimeRegressionTests(unittest.TestCase):
             self.assertAlmostEqual(candidate_rm._hyro_last_day_profits["2026-04-10"], 14.685, places=6)
             self.assertAlmostEqual(candidate_rm._hyro_last_day_profits["2026-04-11"], 13.425, places=6)
 
+    def test_get_rpc_cleans_up_sessions_and_context_on_init_and_remove_errors(self):
+        import asyncio
+        import tempfile
+        from sqlalchemy import event, text
+        from freqtrade.persistence import Trade, init_db
+        from freqtrade.persistence.custom_data import _CustomData
+        from freqtrade.persistence.models import _request_id_ctx_var
+        from freqtrade.rpc.api_server import deps
+
+        prev_trade_sess = getattr(Trade, "session", None)
+        prev_custom_sess = getattr(_CustomData, "session", None)
+        engine = None
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "rpc_cleanup_test.sqlite"
+            try:
+                init_db(f"sqlite:///{db_path}")
+                engine = Trade.session.get_bind()
+                Trade.session.remove()
+                conn_counts = {"opened": 0, "closed": 0}
+                event.listen(engine, "connect", lambda *_: conn_counts.__setitem__("opened", conn_counts["opened"] + 1))
+                event.listen(engine, "close", lambda *_: conn_counts.__setitem__("closed", conn_counts["closed"] + 1))
+                self.assertEqual(len(Trade.session.registry.registry), 0)
+                self.assertEqual(len(_CustomData.session.registry.registry), 0)
+
+                with patch.object(deps, "get_rpc_optional", return_value=SimpleNamespace(name="dummy_rpc")):
+                    # Path 1: 20 injected errors BEFORE yield (during _CustomData.session.rollback after Trade.rollback)
+                    async def _run_init_faults():
+                        initial_ctx = _request_id_ctx_var.get()
+                        for _ in range(20):
+                            gen = deps.get_rpc()
+                            with self.assertRaises(RuntimeError):
+                                await gen.__anext__()
+                            self.assertEqual(_request_id_ctx_var.get(), initial_ctx)
+
+                    with patch.object(_CustomData.session, "rollback", side_effect=RuntimeError("init boom")):
+                        asyncio.run(_run_init_faults())
+
+                    self.assertEqual(len(Trade.session.registry.registry), 0)
+                    self.assertEqual(len(_CustomData.session.registry.registry), 0)
+                    self.assertEqual(conn_counts["opened"], conn_counts["closed"])
+
+                    # Path 1b: 20 injected errors directly in Trade.rollback()
+                    with patch.object(Trade, "rollback", side_effect=RuntimeError("trade rollback boom")):
+                        asyncio.run(_run_init_faults())
+
+                    self.assertEqual(len(Trade.session.registry.registry), 0)
+                    self.assertEqual(len(_CustomData.session.registry.registry), 0)
+                    self.assertEqual(conn_counts["opened"], conn_counts["closed"])
+
+                    # Path 2: error injected DURING Trade.session.remove() must still clean _CustomData and reset context
+                    async def _run_remove_fault():
+                        initial_ctx = _request_id_ctx_var.get()
+                        gen = deps.get_rpc()
+                        rpc_obj = await gen.__anext__()
+                        self.assertEqual(rpc_obj.name, "dummy_rpc")
+                        self.assertNotEqual(_request_id_ctx_var.get(), initial_ctx)
+                        Trade.session.execute(text("SELECT 1")).fetchone()
+                        _CustomData.session.execute(text("SELECT 1")).fetchone()
+                        self.assertEqual(len(Trade.session.registry.registry), 1)
+                        self.assertEqual(len(_CustomData.session.registry.registry), 1)
+                        with patch.object(Trade.session, "remove", side_effect=RuntimeError("remove boom")):
+                            with self.assertRaises(RuntimeError):
+                                await gen.aclose()
+                        self.assertEqual(_request_id_ctx_var.get(), initial_ctx)
+
+                    asyncio.run(_run_remove_fault())
+                    self.assertEqual(len(_CustomData.session.registry.registry), 0)
+                    # Clean up the intentionally blocked Trade.session entry after verification
+                    Trade.session.registry.clear()
+            finally:
+                if engine is not None:
+                    engine.dispose()
+                if prev_trade_sess is not None:
+                    Trade.session = prev_trade_sess
+                if prev_custom_sess is not None:
+                    _CustomData.session = prev_custom_sess
+
 
 if __name__ == "__main__":
     unittest.main()

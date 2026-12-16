@@ -18,19 +18,33 @@ FLAGS = ("macro_paused", "data_fault", "risk_halt", "manual_lock")
 def publish_fault_event(directory, profile, reason):
     """Secondary workers may only append fault signals, never mutate order intents.
 
-    Separate SQLite connection, 500 ms busy timeout, no shared in-process lock.
+    Separate SQLite connection, 1000 ms busy timeout, no shared in-process lock.
+    Uses BEGIN IMMEDIATE so check-and-insert deduplication is atomic across
+    concurrent writers while preserving insertion during a pending acknowledge.
     If storage is unavailable the caller still latches memory and the heartbeat
     gate remains fail-closed. No software can promise durability on failed storage.
     """
     path = Path(directory) / "order_journal" / "orders.sqlite"
     connection = None
     try:
-        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=0.5)
+        connection = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=rw",
+            uri=True,
+            timeout=1.0,
+            isolation_level=None,
+        )
+        connection.execute("PRAGMA busy_timeout=1000")
         connection.execute("PRAGMA synchronous=FULL")
-        binding = json.loads(connection.execute("SELECT value FROM binding WHERE id=1").fetchone()[0])
-        if any(binding.get(k) != profile[k] for k in ("account_id", "challenge_id", "phase_id", "profile_id")):
-            return False
-        with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            binding_row = connection.execute("SELECT value FROM binding WHERE id=1").fetchone()
+            if binding_row is None:
+                connection.execute("ROLLBACK")
+                return False
+            binding = json.loads(binding_row[0])
+            if any(binding.get(k) != profile[k] for k in ("account_id", "challenge_id", "phase_id", "profile_id")):
+                connection.execute("ROLLBACK")
+                return False
             ctrl_row = connection.execute("SELECT value FROM control WHERE id=1").fetchone()
             ctrl_state = json.loads(ctrl_row[0]) if ctrl_row else {}
             ack = ctrl_state.get("ack") or {}
@@ -45,6 +59,11 @@ def publish_fault_event(directory, profile, reason):
                     "INSERT INTO fault_events(event_id,created_ms,reason) VALUES (?,?,?)",
                     (uuid.uuid4().hex, int(time.time() * 1000), reason_text),
                 )
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
         return True
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
         return False
