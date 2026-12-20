@@ -783,8 +783,9 @@ class PropAuditRegressionTests(unittest.TestCase):
     def test_a2_midnight_rollover_grace_prevents_sticky_data_fault(self):
         day1 = datetime(2026, 11, 10, 23, 59, 57, tzinfo=UTC)
         day2_grace = datetime(2026, 11, 11, 0, 0, 2, tzinfo=UTC)
-        day2_ready = datetime(2026, 11, 11, 0, 0, 5, tzinfo=UTC)
-        day2_stale = datetime(2026, 11, 11, 0, 0, 25, tzinfo=UTC)
+        day2_slow = datetime(2026, 11, 11, 0, 0, 25, tzinfo=UTC)
+        day2_ready = datetime(2026, 11, 11, 0, 0, 30, tzinfo=UTC)
+        day2_stale = datetime(2026, 11, 11, 0, 0, 50, tzinfo=UTC)
 
         b_day1 = baseline(self.profile, now=day1)
         b_day1["last_updated"] = day1.isoformat()
@@ -822,6 +823,17 @@ class PropAuditRegressionTests(unittest.TestCase):
         self.assertFalse(ctrl_grace["data_fault"])
         self.assertTrue(ctrl_grace["macro_paused"])
 
+        # Within 45s midnight rollover grace (e.g. slow overnight reconciliation at 00:00:25):
+        # still reversible pause, NO sticky data_fault.
+        with patch("freqtrade.prop_controls.datetime") as dt_mock:
+            dt_mock.now.return_value = day2_slow
+            dt_mock.fromisoformat = datetime.fromisoformat
+            paused_slow = sync_prop_controls(bot)
+        ctrl_slow = read_control(journal)
+        self.assertTrue(paused_slow)
+        self.assertFalse(ctrl_slow["data_fault"])
+        self.assertTrue(ctrl_slow["macro_paused"])
+
         # Once supervisor publishes day2 baseline: automatic recovery without manual ACK.
         b_day2 = baseline(self.profile, now=day2_ready)
         state_day2 = reconciled_state(self.profile, b_day2, day2_ready, halted=False)
@@ -836,7 +848,7 @@ class PropAuditRegressionTests(unittest.TestCase):
         self.assertFalse(ctrl_ready["data_fault"])
         self.assertFalse(ctrl_ready["macro_paused"])
 
-        # Beyond 15s stale window without new baseline: still fails closed into data_fault.
+        # Beyond 45s stale window without new baseline: still fails closed into data_fault.
         self.state_file.write_text(json.dumps(state_day1))
         with patch("freqtrade.prop_controls.datetime") as dt_mock:
             dt_mock.now.return_value = day2_stale

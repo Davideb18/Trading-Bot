@@ -89,14 +89,14 @@ def write_control(journal, state, event):
             (uuid.uuid4().hex, int(time.time() * 1000), json.dumps({"event": event, "state": state})))
 
 
-def _read_supervisor_state_raw(config, now=None):
+def _read_supervisor_state_raw(config, now=None, *, max_age_seconds=15):
     now = now or datetime.now(UTC)
     state = json.loads((Path(config["user_data_dir"]) / "risk_manager_prop_state.json").read_text())
     profile = profile_from_config(config)
     updated = utc_time(state["last_updated"])
     if (state.get("profile") != profile or state.get("risk_schema_version") != 2
             or state.get("control_schema_version") != 1
-            or not 0 <= (now - updated).total_seconds() <= 15):
+            or not 0 <= (now - updated).total_seconds() <= max_age_seconds):
         raise ValueError("Missing, stale or mismatched supervisor control state")
     for key in ("data_fault", "nuclear_triggered", "macro_paused", "data_valid"):
         if type(state.get(key)) is not bool:
@@ -119,7 +119,26 @@ def sync_prop_controls(bot, *, allow_ack=False):
         return True
     rollover_pending = False
     try:
-        source, profile, updated, check_now = _read_supervisor_state_raw(bot.config)
+        try:
+            source, profile, updated, check_now = _read_supervisor_state_raw(bot.config)
+        except ValueError:
+            # Right after 00:00 UTC, reconciling open overnight positions via Bybit V5 can take
+            # >15s. Allow a bounded 45s rollover grace (entries still paused via macro_paused,
+            # capital gate stays strictly <=15s) before latching a sticky data_fault.
+            check_now = datetime.now(UTC)
+            if check_now.hour == 0 and check_now.minute == 0:
+                source, profile, updated, check_now = _read_supervisor_state_raw(
+                    bot.config, now=check_now, max_age_seconds=45
+                )
+                if not (
+                    updated.astimezone(UTC).date() < check_now.astimezone(UTC).date()
+                    and not source["data_fault"]
+                    and not source["nuclear_triggered"]
+                    and source["data_valid"]
+                ):
+                    raise
+            else:
+                raise
         if source["data_valid"]:
             try:
                 validate_baseline(source["baseline"], profile, check_now)
