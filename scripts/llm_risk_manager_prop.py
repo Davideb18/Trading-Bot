@@ -944,6 +944,10 @@ class RiskManager(RiskGuard):
             emergency=emergency,
             autonomous_rollover=True,
             transient_grace_cycles=3,
+            # Bybit Demo API occasionally has 5-15 min retCode 10016 outages.
+            # Keep entries paused immediately via transient_paused, auto-resume after
+            # 3 verified healthy cycles, and escalate to sticky data_fault after ~30-36 min.
+            max_transient_outage_cycles=360,
         )
         self.rules_api = FreqtradeAPIClient(FREQTRADE_API_URL, FREQTRADE_USERNAME, FREQTRADE_PASSWORD)
         self.inactivity_keepalive_enabled = False
@@ -1050,6 +1054,7 @@ class RiskManager(RiskGuard):
                 return None
 
         transient_failures = 0
+        transient_alert_active = False
         while not self._shutdown.is_set():
             req_pause = getattr(self, "request_rules_pause", None)
             notifier = getattr(self, "_notify_telegram", None)
@@ -1382,10 +1387,33 @@ class RiskManager(RiskGuard):
                     odf = state.get("operating_daily_floor")
                     oof = state.get("operating_overall_floor")
                     if state.get("nuclear_triggered"):
+                        transient_alert_active = False
                         notifier("nuclear_halt", f"🛑 EMERGENCY HALT ACTIVE: {state.get('halt_reason')}", min_interval_sec=3600.0)
                     elif state.get("data_fault"):
+                        transient_alert_active = False
                         notifier("data_fault", "⚠️ HyroTrader Supervisor data_fault locked entries!", min_interval_sec=3600.0)
+                    elif state.get("transient_paused"):
+                        if getattr(self, "_transient_failures", 0) >= 12:
+                            transient_alert_active = True
+                            notifier(
+                                "transient_outage_warn",
+                                "⚠️ Bybit/API temporaneamente non raggiungibile: nuovi ingressi in pausa di sicurezza. "
+                                "Ripartenza automatica appena torna online (blocco manuale oltre ~30-36 min).",
+                                min_interval_sec=1800.0,
+                            )
                     elif isinstance(eq, (int, float)):
+                        if transient_alert_active and state.get("data_valid") is True:
+                            transient_alert_active = False
+                            recovery_msg = (
+                                "✅ API ripristinate e stato verificato: bot tornato RUNNING automaticamente."
+                                if not state.get("wake_up_lock")
+                                else "✅ API ripristinate e stato verificato (ingressi ancora in pausa per altro blocco attivo)."
+                            )
+                            notifier(
+                                "transient_outage_recovered",
+                                recovery_msg,
+                                min_interval_sec=60.0,
+                            )
                         if isinstance(odf, (int, float)) and eq - odf <= self.initial_balance * 0.01:
                             notifier("dd_daily_near", f"⚠️ Daily DD proximity: equity=${eq:.2f} floor=${odf:.2f}", min_interval_sec=1800.0)
                         elif isinstance(oof, (int, float)) and eq - oof <= self.initial_balance * 0.01:

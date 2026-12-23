@@ -860,6 +860,139 @@ class HttpTests(unittest.TestCase):
         post_mock.assert_not_called()
         force_exit_mock.assert_not_called()
 
+    def test_transient_outage_auto_recovers_within_36m_and_notifies_telegram(self):
+        import llm_risk_manager_prop as lrmp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "config_prop_nfix8.json"
+            state_path = root / "risk_manager_prop_state.json"
+            base_cfg = configured_account()
+            base_cfg["user_data_dir"] = str(root)
+            cfg_path.write_text(json.dumps(base_cfg))
+            profile = profile_from_config(base_cfg)
+            now = datetime.now(timezone.utc)
+            b = baseline(profile, now=now)
+            (root / "risk_manager_prop_baseline.json").write_text(json.dumps(b))
+
+            direct_mock = Mock()
+            emergency_mock = Mock()
+            with patch.object(lrmp, "PROFILE_CONFIG", cfg_path), \
+                 patch.object(lrmp, "STATE_FILE", state_path), \
+                 patch.object(lrmp, "MACRO_GUARD_MODE", "off"), \
+                 patch.object(lrmp, "LLM_SENTINEL_ENABLED", False), \
+                 patch.object(lrmp, "configure_logging", return_value=True), \
+                 patch.object(lrmp, "independent_supervisor", side_effect=lambda p, sf, ctrl: (direct_mock, emergency_mock)), \
+                 patch("freqtrade.prop_security.supervisor_config", side_effect=lambda c: c), \
+                 patch("freqtrade.prop_security.validate_deployment", return_value=profile), \
+                 patch("llm_risk_manager_prop.signal.signal"):
+                rm = lrmp.RiskManager()
+            self.assertEqual(rm.max_transient_outage_cycles, 360)
+
+            api = Mock()
+            api.get_prop_profile.return_value = profile
+            api.get_prop_control.return_value = {"verified": True, "flat": True, "pending_entries": False, "ack": None}
+            api.start_trading.return_value = True
+            api.get_equity.return_value = None  # Simulate Bybit Demo retCode 10016 outage
+
+            state_path.write_text(json.dumps(reconciled_state(profile, b, now, halted=False)))
+            guard = RiskGuard(
+                api, state_path, profile=profile, emergency=Mock(),
+                autonomous_rollover=True, transient_grace_cycles=3, max_transient_outage_cycles=360,
+            )
+            self.assertIsNone(guard.state_error)
+            # 150 cycles (~15 min outage): entries paused, NO sticky data_fault
+            for _ in range(150):
+                guard._check_drawdown(now)
+            self.assertTrue(guard.state["transient_paused"])
+            self.assertFalse(guard.state["data_fault"])
+            self.assertTrue(guard.state["wake_up_lock"])
+            api.report_fault.assert_not_called()
+
+            # Telegram rules loop emits throttled transient warning (not data_fault) and then recovery alert
+            alerts = []
+            now_ms = int(now.timestamp() * 1000)
+            recent_trade = {
+                "open_timestamp": now_ms,
+                "close_timestamp": now_ms,
+                "profit_abs": 5.0,
+                "cost": 300.0,
+                "profit_ratio": 0.015,
+            }
+            mgr = SimpleNamespace(
+                _shutdown=SimpleNamespace(is_set=Mock(side_effect=[False, False, True]), wait=Mock()),
+                rules_api=SimpleNamespace(get_open_trades=lambda: [], get_trades=lambda limit=500: [recent_trade]),
+                nuclear_triggered=False,
+                initial_balance=5000.0,
+                profile=profile,
+                state={
+                    "transient_paused": True,
+                    "data_fault": False,
+                    "nuclear_triggered": False,
+                    "data_valid": True,
+                    "wake_up_lock": True,
+                    "last_equity": 5000.0,
+                },
+                _transient_failures=150,
+                _notify_telegram=lambda k, m, **kw: alerts.append(k),
+                request_rules_pause=Mock(),
+            )
+            def _flip_state(_secs):
+                mgr.state.update(transient_paused=False, data_valid=True, wake_up_lock=False)
+                mgr._transient_failures = 0
+            mgr._shutdown.wait.side_effect = _flip_state
+            lrmp.RiskManager._hyrotrader_rules_loop(mgr)
+            self.assertEqual(alerts, ["transient_outage_warn", "transient_outage_recovered"])
+
+            # Recovery: 3 consecutive verified healthy cycles auto-clear transient_paused and call start_trading
+            api.get_equity.return_value = 5000.0
+            guard._check_drawdown(now)
+            guard._check_drawdown(now)
+            self.assertTrue(guard.state["transient_paused"])
+            guard._check_drawdown(now)
+            self.assertFalse(guard.state["transient_paused"])
+            self.assertFalse(guard.state["data_fault"])
+            self.assertFalse(guard.state["wake_up_lock"])
+            api.start_trading.assert_called_once()
+
+            # Prolonged outage beyond 360 cycles (~30-36 min) MUST still escalate to sticky data_fault
+            api.get_equity.return_value = None
+            for _ in range(361):
+                guard._check_drawdown(now)
+            self.assertTrue(guard.state["data_fault"])
+            api.report_fault.assert_called()
+
+            # Hard faults MUST bypass transient grace and lock data_fault on cycle 1
+            from freqtrade.supervisor_bybit import AccountMismatch, UnverifiedAccount
+
+            mismatch_state = root / "state_mismatch.json"
+            mismatch_state.write_text(json.dumps(reconciled_state(profile, b, now, halted=False)))
+            mismatch_api = Mock()
+            mismatch_api.get_prop_profile.side_effect = AccountMismatch("UID mismatch")
+            mismatch_guard = RiskGuard(
+                mismatch_api, mismatch_state, profile=profile, emergency=Mock(),
+                autonomous_rollover=True, transient_grace_cycles=3, max_transient_outage_cycles=360,
+            )
+            mismatch_guard._check_drawdown(now)
+            self.assertTrue(mismatch_guard.state["data_fault"])
+            mismatch_api.report_fault.assert_called_once()
+
+            flow_state = root / "state_flow.json"
+            flow_state.write_text(json.dumps(reconciled_state(profile, b, now, halted=False)))
+            flow_api = Mock()
+            flow_api.get_prop_profile.return_value = profile
+            flow_api.get_equity.return_value = 5000.0
+            flow_api.reconcile_midnight_baseline.side_effect = UnverifiedAccount(
+                "External or unverified capital flow detected: TRANSFER_OUT"
+            )
+            flow_guard = RiskGuard(
+                flow_api, flow_state, profile=profile, emergency=Mock(),
+                autonomous_rollover=True, transient_grace_cycles=3, max_transient_outage_cycles=360,
+            )
+            flow_guard._check_drawdown(now + timedelta(days=1))
+            self.assertTrue(flow_guard.state["data_fault"])
+            flow_api.report_fault.assert_called_once()
+
     def test_rpc_delete_and_cancel_open_order_blocked_under_prop_profile(self):
         from freqtrade.enums import State
         trade = SimpleNamespace(id=1, is_open=True, open_orders=[], pair="BTC/USDT:USDT")
